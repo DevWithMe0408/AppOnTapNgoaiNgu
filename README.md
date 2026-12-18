@@ -59,9 +59,9 @@ Bạn có thể chọn **1 trong 2 cách** sau:
    Chờ khoảng 30 giây – 1 phút để tải xong các gói cần thiết.
 
 ### Bước 4: Mở ứng dụng và bắt đầu học
-- **Cách mở thông thường:** Bấm đúp vào file **`Start-App.bat`**.
-  - Lần đầu tiên chạy, app sẽ tự động đóng gói giao diện (`dist/client`), tạo file cơ sở dữ liệu sạch tại `data/learning.db` và nạp sẵn các câu mẫu từ `imports/master-data.csv`.
-- **Cách mở không hiện cửa sổ dòng lệnh đen:** Bấm đúp vào file **`Start-App-Silent.vbs`**.
+- **Lần đầu mở:** Bấm đúp vào file **`Start-App.bat`**.
+  - App sẽ tự động đóng gói giao diện (`dist/client`), tạo file cơ sở dữ liệu sạch tại `data/learning.db`, nạp sẵn các câu mẫu từ `imports/master-data.csv` và **tự tạo shortcut `AppOnTapNgoaiNgu` có sẵn icon** ngay trong thư mục.
+- **Các lần sau (mở nhanh có icon, không hiện cửa sổ đen):** Bấm đúp vào **`AppOnTapNgoaiNgu`** (hoặc copy shortcut này ra màn hình Desktop để mở tiện hơn), hoặc bấm đúp **`Start-App-Silent.vbs`**.
 
 ---
 

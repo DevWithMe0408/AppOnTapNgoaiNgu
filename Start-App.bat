@@ -2,6 +2,11 @@
 setlocal EnableExtensions
 cd /d "%~dp0"
 
+:: Tu dong tao Shortcut co iconApp.ico ngay trong thu muc app (neu chua co)
+if not exist "%~dp0AppOnTapNgoaiNgu.lnk" if exist "%~dp0iconApp.ico" (
+  powershell -NoProfile -Command "$ws = New-Object -ComObject WScript.Shell; $s = $ws.CreateShortcut('%~dp0AppOnTapNgoaiNgu.lnk'); $s.TargetPath = '%~dp0Start-App-Silent.vbs'; $s.WorkingDirectory = '%~dp0'; $s.IconLocation = '%~dp0iconApp.ico,0'; $s.Description = 'Mo App On Tap Ngoai Ngu'; $s.Save()" >nul 2>nul
+)
+
 :: Dam bao tim thay Node.js LTS ngay ca khi Windows chua cap nhat PATH cua Explorer
 if exist "C:\Program Files\nodejs\node.exe" (
   set "PATH=C:\Program Files\nodejs;%PATH%"

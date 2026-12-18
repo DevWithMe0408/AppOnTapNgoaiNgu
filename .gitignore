@@ -4,6 +4,7 @@ dist/
 
 # Logs & OS
 *.log
+*.lnk
 .DS_Store
 Thumbs.db
 
