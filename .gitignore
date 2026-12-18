@@ -1,0 +1,39 @@
+# Dependencies & Build
+node_modules/
+dist/
+
+# Logs & OS
+*.log
+.DS_Store
+Thumbs.db
+
+# Personal Database & Backups (each user gets a fresh DB on first run)
+data/*.db
+data/*.db-journal
+data/*.db-wal
+data/*.db-shm
+data/backups/
+Luyện Suy Nghĩ Tiếng Pháp Hàng Ngày - Tổng hợp câu.csv
+
+# Environment & Secret Keys
+.env
+.env.*
+*.key
+*.pem
+*.p12
+*.pfx
+secrets/
+
+# Internal Design Docs & AI Agent Configs
+.agents/
+AGENTS.md
+01-danh-gia-lua-chon-cong-nghe.md
+02-danh-gia-thong-nhat-nghiep-vu.md
+03-thong-nhat-cong-nghe.md
+04-ke-hoach-va-checklist-thuc-thi.md
+05-thiet-ke-chi-tiet-he-thong.md
+06-chuan-master-va-prompt-antigravity.md
+
+# Local Portable Packaging
+runtime/
+release/

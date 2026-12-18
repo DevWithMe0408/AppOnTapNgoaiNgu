@@ -1,0 +1,5 @@
+external_id,lang,type,vi_text,target_text,phrases,answer_vi_text,answer_target_text,note
+EN-S001,en,STANDALONE,"Tôi đang cố gắng [1:tập thói quen] dậy sớm [2:mặc dù] trời khá lạnh.","[2:Even though] it's quite cold, I'm trying to [1:get into the habit of] waking up early.","tập thói quen = get into the habit of; mặc dù = even though",,,Ví dụ mẫu câu đơn đảo thứ tự 2 cụm
+EN-S002,en,QA_PAIR,"Bạn có định [tham gia buổi họp] chiều nay không?","Are you going to [attend the meeting] this afternoon?","tham gia buổi họp = attend the meeting","Có, tôi đã [chuẩn bị xong tài liệu] từ sáng nay rồi.","Yes, I [finished preparing the documents] this morning.","chuẩn bị xong tài liệu = finish preparing the documents"
+FR-S001,fr,STANDALONE,"Bạn thường làm gì [ở trường] vào buổi sáng?","Qu'est-ce que tu fais [à l'école] le matin ?","ở trường = à l'école",,,Ví dụ kiểm tra Qu'est-ce và l'école cùng dấu hỏi rời
+FR-S002,fr,QUESTION_ONLY,"Tại sao bạn quyết định [học tiếng Pháp] ngay từ đầu?","Pourquoi as-tu décidé [d'apprendre le français] au départ ?","học tiếng Pháp = apprendre le français",,,Câu hỏi chưa có câu trả lời (có thể bổ sung sau)
