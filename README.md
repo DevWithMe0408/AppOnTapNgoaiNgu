@@ -59,9 +59,10 @@ Bạn có thể chọn **1 trong 2 cách** sau:
    Chờ khoảng 30 giây – 1 phút để tải xong các gói cần thiết.
 
 ### Bước 4: Mở ứng dụng và bắt đầu học
-- **Lần đầu mở:** Bấm đúp vào file **`Start-App.bat`**.
-  - App sẽ tự động đóng gói giao diện (`dist/client`), tạo file cơ sở dữ liệu sạch tại `data/learning.db`, nạp sẵn các câu mẫu từ `imports/master-data.csv` và **tự tạo shortcut `AppOnTapNgoaiNgu` có sẵn icon** ngay trong thư mục.
-- **Các lần sau (mở nhanh có icon, không hiện cửa sổ đen):** Bấm đúp vào **`AppOnTapNgoaiNgu`** (hoặc copy shortcut này ra màn hình Desktop để mở tiện hơn), hoặc bấm đúp **`Start-App-Silent.vbs`**.
+- **Chỉ cần bấm đúp vào 1 file duy nhất:** **`AppOnTapNgoaiNgu.exe`** (file có sẵn biểu tượng của ứng dụng, mở trực tiếp không hiện cửa sổ dòng lệnh đen).
+  - Lần đầu tiên chạy, app sẽ tự động đóng gói giao diện (`dist/client`), tạo file cơ sở dữ liệu sạch tại `data/learning.db` và nạp sẵn các câu mẫu từ `imports/master-data.csv` (vui lòng chờ khoảng 5–10 giây để cửa sổ app hiện lên).
+  - *(Nếu Windows SmartScreen hiện cảnh báo bảo vệ ở lần mở đầu tiên sau khi tải từ GitHub, bạn bấm **More info** → **Run anyway**; hoặc có thể mở thay thế bằng `Start-App.bat`.)*
+  - Mẹo: Bạn có thể bấm chuột phải vào `AppOnTapNgoaiNgu.exe` → **Send to → Desktop (create shortcut)** để đưa biểu tượng app ra ngoài màn hình chính.
 
 ---
 
