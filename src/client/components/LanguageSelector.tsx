@@ -55,13 +55,20 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
   return (
     <div className="max-w-4xl mx-auto px-4 py-8">
       <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-4 mb-8">
-        <div>
-          <h1 className="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight">
-            Ôn Tập Câu & Cụm Từ Ngoại Ngữ
-          </h1>
-          <p className="text-slate-600 text-sm mt-1">
-            Chọn riêng không gian ngôn ngữ để bắt đầu phiên học tập trung (SRS & Cặp Hỏi–Đáp).
-          </p>
+        <div className="flex items-center gap-3.5">
+          <img
+            src="/iconApp.png"
+            alt="App Icon"
+            className="w-12 h-12 rounded-xl shadow-sm border border-slate-200 object-cover shrink-0 bg-white"
+          />
+          <div>
+            <h1 className="text-2xl sm:text-3xl font-bold text-slate-900 tracking-tight">
+              Ôn Tập Câu & Cụm Từ Ngoại Ngữ
+            </h1>
+            <p className="text-slate-600 text-sm mt-1">
+              Chọn riêng không gian ngôn ngữ để bắt đầu phiên học tập trung (SRS & Cặp Hỏi–Đáp).
+            </p>
+          </div>
         </div>
 
         <button
