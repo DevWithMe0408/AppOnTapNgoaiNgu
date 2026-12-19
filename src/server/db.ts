@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -104,7 +105,136 @@ CREATE INDEX IF NOT EXISTS idx_sentences_target_dedup
 
 CREATE INDEX IF NOT EXISTS idx_sentences_vi_dedup
     ON sentences(vi_dedup_key);
+
+CREATE TABLE IF NOT EXISTS app_settings (
+    id                           INTEGER PRIMARY KEY CHECK (id = 1),
+
+    profile_id                   TEXT NOT NULL,
+    device_id                    TEXT NOT NULL,
+    device_name                  TEXT NOT NULL DEFAULT 'Desktop',
+    display_name                 TEXT NOT NULL DEFAULT 'Bạn',
+    default_lang                 TEXT NOT NULL DEFAULT 'en' CHECK (default_lang IN ('en', 'fr')),
+    study_goal_note              TEXT NULL,
+
+    daily_new_limit_en           INTEGER NOT NULL DEFAULT 15 CHECK (daily_new_limit_en >= 0),
+    daily_new_limit_fr           INTEGER NOT NULL DEFAULT 15 CHECK (daily_new_limit_fr >= 0),
+    daily_review_limit_en        INTEGER NOT NULL DEFAULT 0  CHECK (daily_review_limit_en >= 0),
+    daily_review_limit_fr        INTEGER NOT NULL DEFAULT 0  CHECK (daily_review_limit_fr >= 0),
+
+    require_due_before_new       INTEGER NOT NULL DEFAULT 1  CHECK (require_due_before_new IN (0, 1)),
+    requeue_mode                 TEXT NOT NULL DEFAULT 'end_of_session'
+                                 CHECK (requeue_mode IN ('end_of_session', 'before_new_cards')),
+    day_reset_hour               INTEGER NOT NULL DEFAULT 4  CHECK (day_reset_hour BETWEEN 0 AND 23),
+    tts_rate                     REAL NOT NULL DEFAULT 1.0   CHECK (tts_rate BETWEEN 0.5 AND 1.5),
+
+    sync_folder_path             TEXT NULL,
+    auto_sync_enabled            INTEGER NOT NULL DEFAULT 0  CHECK (auto_sync_enabled IN (0, 1)),
+    auto_sync_interval_minutes   INTEGER NOT NULL DEFAULT 30 CHECK (auto_sync_interval_minutes BETWEEN 5 AND 180),
+    last_synced_revision         INTEGER NOT NULL DEFAULT 0,
+    last_synced_at               TEXT NULL,
+    has_pending_changes          INTEGER NOT NULL DEFAULT 0  CHECK (has_pending_changes IN (0, 1)),
+
+    settings_updated_at_json     TEXT NOT NULL DEFAULT '{}',
+    updated_at                   TEXT NOT NULL
+);
 `;
+
+function getTableColumnNames(db: DatabaseSync, tableName: string): Set<string> {
+  const rows = db.prepare(`PRAGMA table_info(${tableName})`).all() as Array<{
+    name: string;
+  }>;
+  return new Set(rows.map((r) => r.name));
+}
+
+/**
+ * Migration idempotent cho `data/learning.db` cũ:
+ * - Thêm cột `sync_uid`, `content_updated_at`, `deleted_at` trên `sentences`
+ * - Thêm cột `log_uid`, `device_id` trên `review_logs`
+ * - Đảm bảo tồn tại dòng cấu hình duy nhất `app_settings` (`id = 1`)
+ * - Backfill UUID & timestamp ổn định cho dữ liệu cũ mà không làm mất lịch sử học.
+ */
+export function runMigrations(db: DatabaseSync): void {
+  const sentenceCols = getTableColumnNames(db, 'sentences');
+  if (!sentenceCols.has('sync_uid')) {
+    db.exec('ALTER TABLE sentences ADD COLUMN sync_uid TEXT NULL;');
+  }
+  if (!sentenceCols.has('content_updated_at')) {
+    db.exec('ALTER TABLE sentences ADD COLUMN content_updated_at TEXT NULL;');
+  }
+  if (!sentenceCols.has('deleted_at')) {
+    db.exec('ALTER TABLE sentences ADD COLUMN deleted_at TEXT NULL;');
+  }
+
+  const reviewLogCols = getTableColumnNames(db, 'review_logs');
+  if (!reviewLogCols.has('log_uid')) {
+    db.exec('ALTER TABLE review_logs ADD COLUMN log_uid TEXT NULL;');
+  }
+  if (!reviewLogCols.has('device_id')) {
+    db.exec('ALTER TABLE review_logs ADD COLUMN device_id TEXT NULL;');
+  }
+
+  db.exec(`
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_sentences_sync_uid
+        ON sentences(sync_uid)
+        WHERE sync_uid IS NOT NULL;
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_review_logs_uid
+        ON review_logs(log_uid)
+        WHERE log_uid IS NOT NULL;
+  `);
+
+  const nowIso = new Date().toISOString();
+  let settingsRow = db
+    .prepare('SELECT id, device_id FROM app_settings WHERE id = 1')
+    .get() as { id: number; device_id: string } | undefined;
+
+  if (!settingsRow) {
+    const profileId = crypto.randomUUID();
+    const deviceId = crypto.randomUUID();
+    db.prepare(
+      `INSERT INTO app_settings (
+         id, profile_id, device_id, device_name, display_name, default_lang,
+         settings_updated_at_json, updated_at
+       ) VALUES (1, ?, ?, 'Desktop', 'Bạn', 'en', '{}', ?)`
+    ).run(profileId, deviceId, nowIso);
+    settingsRow = { id: 1, device_id: deviceId };
+  }
+
+  // Backfill `sentences.content_updated_at` = `created_at`
+  db.exec(
+    'UPDATE sentences SET content_updated_at = created_at WHERE content_updated_at IS NULL;'
+  );
+
+  // Backfill `sentences.sync_uid` bằng UUID ổn định
+  const missingSentenceUids = db
+    .prepare('SELECT id FROM sentences WHERE sync_uid IS NULL')
+    .all() as Array<{ id: number }>;
+  if (missingSentenceUids.length > 0) {
+    const updateSentenceUidStmt = db.prepare(
+      'UPDATE sentences SET sync_uid = ? WHERE id = ?'
+    );
+    for (const row of missingSentenceUids) {
+      updateSentenceUidStmt.run(crypto.randomUUID(), row.id);
+    }
+  }
+
+  // Backfill `review_logs.log_uid` và `review_logs.device_id`
+  const missingLogUids = db
+    .prepare('SELECT id FROM review_logs WHERE log_uid IS NULL')
+    .all() as Array<{ id: number }>;
+  if (missingLogUids.length > 0) {
+    const updateLogUidStmt = db.prepare(
+      'UPDATE review_logs SET log_uid = ? WHERE id = ?'
+    );
+    for (const row of missingLogUids) {
+      updateLogUidStmt.run(crypto.randomUUID(), row.id);
+    }
+  }
+
+  db.prepare(
+    'UPDATE review_logs SET device_id = ? WHERE device_id IS NULL'
+  ).run(settingsRow.device_id);
+}
 
 /**
  * Mở kết nối SQLite với cấu hình an toàn tuyệt đối cho thư mục OneDrive:
@@ -124,6 +254,7 @@ export function openDatabase(dbPath: string = DEFAULT_DB_PATH): DatabaseSync {
     PRAGMA busy_timeout = 5000;
   `);
   db.exec(SCHEMA_DDL);
+  runMigrations(db);
   return db;
 }
 

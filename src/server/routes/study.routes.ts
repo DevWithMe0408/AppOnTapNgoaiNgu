@@ -24,12 +24,15 @@ export function createStudyRoutes(getDb: () => DatabaseSync): Hono {
       );
     }
     const lang: Language = langParam;
-    const limitStr = c.req.query('newLimit') ?? c.req.query('limit') ?? '20';
-    const newLimit = Number.parseInt(limitStr, 10);
+    const limitStr = c.req.query('newLimit') ?? c.req.query('limit');
+    const parsedLimit =
+      limitStr !== undefined ? Number.parseInt(limitStr, 10) : undefined;
     const cards = getStudyQueue(
       getDb(),
       lang,
-      Number.isFinite(newLimit) ? newLimit : 20
+      parsedLimit !== undefined && Number.isFinite(parsedLimit)
+        ? parsedLimit
+        : undefined
     );
     return c.json({ cards });
   });

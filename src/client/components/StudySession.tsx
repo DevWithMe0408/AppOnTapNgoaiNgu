@@ -9,6 +9,7 @@ import {
 } from 'lucide-react';
 import type {
   Language,
+  RequeueMode,
   ReviewGrade,
   SentenceCardDTO,
 } from '../../shared/types';
@@ -25,6 +26,8 @@ import { VietnamesePrompt } from './VietnamesePrompt';
 
 interface StudySessionProps {
   lang: Language;
+  requeueMode?: RequeueMode;
+  refreshQueueSignal?: number;
   onExitToHome: () => void;
   onOpenManager: () => void;
   onStatsChanged: () => void;
@@ -32,6 +35,8 @@ interface StudySessionProps {
 
 export const StudySession: React.FC<StudySessionProps> = ({
   lang,
+  requeueMode = 'end_of_session',
+  refreshQueueSignal = 0,
   onExitToHome,
   onOpenManager,
   onStatsChanged,
@@ -62,7 +67,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const res = await api.getStudyQueue(lang, 25);
+      const res = await api.getStudyQueue(lang);
       setQueue(res.cards);
       setCurrentIndex(0);
       setTypedText('');
@@ -80,7 +85,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
 
   useEffect(() => {
     loadQueue();
-  }, [loadQueue]);
+  }, [loadQueue, refreshQueueSignal]);
 
   const currentCard = queue[currentIndex] ?? null;
 
@@ -212,7 +217,18 @@ export const StudySession: React.FC<StudySessionProps> = ({
         const next = [...prev];
         next[currentIndex] = updatedCard;
         if (appendedCards.length > 0) {
-          next.push(...appendedCards);
+          if (requeueMode === 'before_new_cards') {
+            const firstNewIdx = next.findIndex(
+              (card, idx) => idx > currentIndex && card.status === 'new'
+            );
+            if (firstNewIdx !== -1) {
+              next.splice(firstNewIdx, 0, ...appendedCards);
+            } else {
+              next.push(...appendedCards);
+            }
+          } else {
+            next.push(...appendedCards);
+          }
         }
         return next;
       });

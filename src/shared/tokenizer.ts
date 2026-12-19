@@ -158,31 +158,30 @@ export function evaluateTypingState(
     }
 
     const candidateKeys = [token.cleanKey, ...(token.altCleanKeys ?? [])];
-    let bestKey = token.cleanKey;
-    let bestPrefixLen = -1;
+    let bestRendered = '*'.repeat(token.cleanKey.length);
+    let bestMatchCount = -1;
 
     for (const cand of candidateKeys) {
-      let pLen = 0;
-      const maxCheck = Math.min(typedClean.length, cand.length);
-      while (pLen < maxCheck && typedClean[pLen] === cand[pLen]) {
-        pLen++;
+      let matchCount = 0;
+      let masked = '';
+      for (let i = 0; i < cand.length; i++) {
+        if (i < typedClean.length && typedClean[i] === cand[i]) {
+          masked += cand[i];
+          matchCount++;
+        } else {
+          masked += '*';
+        }
       }
-      if (pLen > bestPrefixLen) {
-        bestPrefixLen = pLen;
-        bestKey = cand;
+      if (matchCount > bestMatchCount) {
+        bestMatchCount = matchCount;
+        bestRendered = masked;
       }
     }
-
-    const prefixLen = Math.max(0, bestPrefixLen);
-    const targetMaskLen = bestKey.length;
-    const renderedText =
-      bestKey.slice(0, prefixLen) +
-      '*'.repeat(Math.max(0, targetMaskLen - prefixLen));
 
     return {
       tokenIndex: idx,
       status: 'PARTIAL_OR_WRONG',
-      renderedText,
+      renderedText: bestRendered,
       usedHint: false,
     };
   });

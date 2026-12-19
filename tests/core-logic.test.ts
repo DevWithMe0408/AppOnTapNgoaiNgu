@@ -99,6 +99,38 @@ describe('Tokenizer & Live Typing Matcher', () => {
     expect(evalRes.activeWordIndex).toBe(1);
   });
 
+  it('reveals positionally matched letters even when earlier letters are wrong (e.g. "aonc" for "donc" -> "*onc")', () => {
+    const tokens = tokenizeSentence('donc');
+
+    const wrongFirst = evaluateTypingState('aonc', tokens, new Set());
+    expect(wrongFirst.isCompleted).toBe(false);
+    expect(wrongFirst.boxes[0]).toMatchObject({
+      status: 'PARTIAL_OR_WRONG',
+      renderedText: '*onc',
+    });
+
+    const wrongMiddle = evaluateTypingState('doxc', tokens, new Set());
+    expect(wrongMiddle.isCompleted).toBe(false);
+    expect(wrongMiddle.boxes[0]).toMatchObject({
+      status: 'PARTIAL_OR_WRONG',
+      renderedText: 'do*c',
+    });
+
+    const extraChar = evaluateTypingState('donca', tokens, new Set());
+    expect(extraChar.isCompleted).toBe(false);
+    expect(extraChar.boxes[0]).toMatchObject({
+      status: 'PARTIAL_OR_WRONG',
+      renderedText: 'donc',
+    });
+
+    const exact = evaluateTypingState('donc', tokens, new Set());
+    expect(exact.isCompleted).toBe(true);
+    expect(exact.boxes[0]).toMatchObject({
+      status: 'MATCHED',
+      renderedText: 'donc',
+    });
+  });
+
   it('matches 100% when typing accent-free without apostrophes or with trailing French punctuation', () => {
     const tokens = tokenizeSentence("Qu'est-ce que tu fais à l'école ?");
     const res1 = evaluateTypingState('questce que tu fais a lecole', tokens);

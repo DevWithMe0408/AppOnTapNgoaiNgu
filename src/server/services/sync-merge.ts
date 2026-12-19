@@ -1,0 +1,764 @@
+import crypto from 'node:crypto';
+import type { DatabaseSync } from 'node:sqlite';
+import type {
+  AppSettingsDTO,
+  Language,
+  ReviewGrade,
+  SentenceRole,
+  SentenceToken,
+  SrsState,
+  StudyStatus,
+  SyncableSettingKey,
+  SyncBackupPayload,
+  SyncBackupPhrase,
+  SyncBackupReviewLog,
+  SyncBackupSentence,
+  SyncBackupVocabItem,
+  SyncMergeResultDTO,
+} from '../../shared/types';
+import { calculateNextSrsState, createInitialSrsState } from '../../shared/srs';
+import { withTransaction } from '../db';
+import { syncPairNextReviewAt } from '../repositories/sentence.repo';
+import { getSettings } from '../repositories/settings.repo';
+
+export const SYNC_SCHEMA_VERSION = 1;
+
+interface DbSentenceRow {
+  id: number;
+  sync_uid: string | null;
+  external_id: string | null;
+  lang: Language;
+  sentence_role: SentenceRole;
+  has_answer: number;
+  pair_group_id: string | null;
+  pair_order: number;
+  vi_text: string;
+  target_text: string;
+  tokens_json: string;
+  target_dedup_key: string;
+  vi_dedup_key: string;
+  content_hash: string;
+  search_norm: string;
+  note: string | null;
+  status: StudyStatus;
+  memory_level: number;
+  repetition_count: number;
+  interval_days: number;
+  ease_factor: number;
+  lapse_count: number;
+  created_at: string;
+  last_reviewed_at: string | null;
+  next_review_at: string;
+  content_updated_at: string | null;
+  deleted_at: string | null;
+}
+
+interface DbVocabRow {
+  id: number;
+  lang: Language;
+  item_type: 'WORD' | 'PHRASE';
+  base_target: string;
+  base_target_norm: string;
+  base_vi: string;
+  created_at: string;
+}
+
+interface DbPhraseRow {
+  id: number;
+  sentence_id: number;
+  vocab_id: number | null;
+  color_slot: number;
+  vi_highlight_text: string;
+  vi_start_idx: number;
+  vi_end_idx: number;
+  target_phrase_text: string;
+  target_word_indices_json: string;
+  vocab_lang?: Language | null;
+  vocab_norm?: string | null;
+}
+
+interface DbReviewLogRow {
+  id: number;
+  log_uid: string | null;
+  sentence_id: number;
+  sentence_sync_uid?: string | null;
+  reviewed_at: string;
+  grade: number;
+  hints_used_count: number;
+  wrong_words_json: string;
+  duration_ms: number;
+  device_id: string | null;
+}
+
+function compareIso(a: string | null | undefined, b: string | null | undefined): number {
+  const ta = a ? Date.parse(a) : 0;
+  const tb = b ? Date.parse(b) : 0;
+  const na = Number.isFinite(ta) ? ta : 0;
+  const nb = Number.isFinite(tb) ? tb : 0;
+  if (na === nb) return 0;
+  return na > nb ? 1 : -1;
+}
+
+export function validateBackupPayload(raw: unknown): SyncBackupPayload {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    throw new Error('Gói Backup/Sync không phải là JSON object hợp lệ.');
+  }
+  const obj = raw as Partial<SyncBackupPayload>;
+  if (obj.schemaVersion !== SYNC_SCHEMA_VERSION) {
+    throw new Error(
+      `Phiên bản schemaVersion không được hỗ trợ (${String(obj.schemaVersion)}). Yêu cầu schemaVersion = ${SYNC_SCHEMA_VERSION}.`
+    );
+  }
+  if (!obj.settings || typeof obj.settings !== 'object') {
+    throw new Error('Thiếu mục settings trong gói Backup/Sync.');
+  }
+  if (!Array.isArray(obj.vocabItems)) {
+    throw new Error('Thiếu hoặc sai định dạng vocabItems.');
+  }
+  if (!Array.isArray(obj.sentences)) {
+    throw new Error('Thiếu hoặc sai định dạng sentences.');
+  }
+  if (!Array.isArray(obj.reviewLogs)) {
+    throw new Error('Thiếu hoặc sai định dạng reviewLogs.');
+  }
+  return obj as SyncBackupPayload;
+}
+
+export function buildBackupPayload(
+  db: DatabaseSync,
+  now: Date = new Date()
+): SyncBackupPayload {
+  const settings = getSettings(db);
+
+  const vocabRows = db
+    .prepare('SELECT * FROM vocab_items ORDER BY lang ASC, base_target_norm ASC')
+    .all() as unknown as DbVocabRow[];
+
+  const vocabItems: SyncBackupVocabItem[] = vocabRows.map((v) => ({
+    lang: v.lang,
+    itemType: v.item_type,
+    baseTarget: v.base_target,
+    baseTargetNorm: v.base_target_norm,
+    baseVi: v.base_vi,
+    createdAt: v.created_at,
+  }));
+
+  const sentenceRows = db
+    .prepare('SELECT * FROM sentences ORDER BY id ASC')
+    .all() as unknown as DbSentenceRow[];
+
+  const phraseRows = db
+    .prepare(
+      `SELECT sp.*, v.lang AS vocab_lang, v.base_target_norm AS vocab_norm
+       FROM sentence_phrases sp
+       LEFT JOIN vocab_items v ON v.id = sp.vocab_id
+       ORDER BY sp.sentence_id ASC, sp.color_slot ASC, sp.id ASC`
+    )
+    .all() as unknown as DbPhraseRow[];
+
+  const phrasesBySid = new Map<number, SyncBackupPhrase[]>();
+  for (const pr of phraseRows) {
+    const sid = Number(pr.sentence_id);
+    const list = phrasesBySid.get(sid) ?? [];
+    list.push({
+      vocabLang: pr.vocab_lang ?? undefined,
+      vocabBaseTargetNorm: pr.vocab_norm ?? null,
+      colorSlot: Number(pr.color_slot),
+      viHighlightText: pr.vi_highlight_text,
+      viStartIdx: Number(pr.vi_start_idx),
+      viEndIdx: Number(pr.vi_end_idx),
+      targetPhraseText: pr.target_phrase_text,
+      targetWordIndices: JSON.parse(pr.target_word_indices_json) as number[],
+    });
+    phrasesBySid.set(sid, list);
+  }
+
+  const sentences: SyncBackupSentence[] = sentenceRows.map((r) => ({
+    syncUid: r.sync_uid || crypto.randomUUID(),
+    externalId: r.external_id ?? null,
+    lang: r.lang,
+    sentenceRole: r.sentence_role,
+    hasAnswer: Number(r.has_answer) === 1,
+    pairGroupId: r.pair_group_id ?? null,
+    pairOrder: (Number(r.pair_order) === 2 ? 2 : 1) as 1 | 2,
+    viText: r.vi_text,
+    targetText: r.target_text,
+    tokens: JSON.parse(r.tokens_json) as SentenceToken[],
+    targetDedupKey: r.target_dedup_key,
+    viDedupKey: r.vi_dedup_key,
+    contentHash: r.content_hash,
+    searchNorm: r.search_norm,
+    note: r.note ?? null,
+    phrases: phrasesBySid.get(Number(r.id)) ?? [],
+    status: r.status,
+    memoryLevel: Number(r.memory_level),
+    repetitionCount: Number(r.repetition_count),
+    intervalDays: Number(r.interval_days),
+    easeFactor: Number(r.ease_factor),
+    lapseCount: Number(r.lapse_count),
+    createdAt: r.created_at,
+    lastReviewedAt: r.last_reviewed_at ?? null,
+    nextReviewAt: r.next_review_at,
+    contentUpdatedAt: r.content_updated_at ?? r.created_at,
+    deletedAt: r.deleted_at ?? null,
+  }));
+
+  const logRows = db
+    .prepare(
+      `SELECT rl.*, s.sync_uid AS sentence_sync_uid
+       FROM review_logs rl
+       JOIN sentences s ON s.id = rl.sentence_id
+       ORDER BY rl.reviewed_at ASC, rl.id ASC`
+    )
+    .all() as unknown as DbReviewLogRow[];
+
+  const reviewLogs: SyncBackupReviewLog[] = logRows
+    .filter((l) => Boolean(l.sentence_sync_uid))
+    .map((l) => ({
+      logUid: l.log_uid || crypto.randomUUID(),
+      sentenceSyncUid: l.sentence_sync_uid!,
+      reviewedAt: l.reviewed_at,
+      grade: Number(l.grade) as ReviewGrade,
+      hintsUsedCount: Number(l.hints_used_count),
+      wrongWords: JSON.parse(l.wrong_words_json || '[]') as string[],
+      durationMs: Number(l.duration_ms),
+      deviceId: l.device_id ?? null,
+    }));
+
+  return {
+    schemaVersion: SYNC_SCHEMA_VERSION,
+    exportedAt: now.toISOString(),
+    profileId: settings.profileId,
+    deviceId: settings.deviceId,
+    deviceName: settings.deviceName,
+    settings: {
+      displayName: settings.displayName,
+      defaultLang: settings.defaultLang,
+      studyGoalNote: settings.studyGoalNote,
+      dailyNewLimitEn: settings.dailyNewLimitEn,
+      dailyNewLimitFr: settings.dailyNewLimitFr,
+      dailyReviewLimitEn: settings.dailyReviewLimitEn,
+      dailyReviewLimitFr: settings.dailyReviewLimitFr,
+      requireDueBeforeNew: settings.requireDueBeforeNew,
+      requeueMode: settings.requeueMode,
+      dayResetHour: settings.dayResetHour,
+      ttsRate: settings.ttsRate,
+      settingsUpdatedAt: settings.settingsUpdatedAt,
+    },
+    vocabItems,
+    sentences,
+    reviewLogs,
+  };
+}
+
+const SYNCABLE_KEY_TO_COLUMN: Record<SyncableSettingKey, string> = {
+  displayName: 'display_name',
+  defaultLang: 'default_lang',
+  studyGoalNote: 'study_goal_note',
+  dailyNewLimitEn: 'daily_new_limit_en',
+  dailyNewLimitFr: 'daily_new_limit_fr',
+  dailyReviewLimitEn: 'daily_review_limit_en',
+  dailyReviewLimitFr: 'daily_review_limit_fr',
+  requireDueBeforeNew: 'require_due_before_new',
+  requeueMode: 'requeue_mode',
+  dayResetHour: 'day_reset_hour',
+  ttsRate: 'tts_rate',
+};
+
+function mergeSettingsLww(
+  db: DatabaseSync,
+  remote: SyncBackupPayload,
+  nowIso: string
+): number {
+  const local = getSettings(db);
+  const remoteTs = remote.settings.settingsUpdatedAt ?? {};
+  const localTs = local.settingsUpdatedAt ?? {};
+  const mergedTs: Partial<Record<SyncableSettingKey, string>> = { ...localTs };
+
+  const updates: string[] = [];
+  const params: Array<string | number | null> = [];
+  let fieldsUpdated = 0;
+
+  const keys = Object.keys(SYNCABLE_KEY_TO_COLUMN) as SyncableSettingKey[];
+  for (const key of keys) {
+    const rVal = remote.settings[key];
+    if (rVal === undefined) continue;
+
+    const rTime = remoteTs[key] ?? null;
+    const lTime = localTs[key] ?? null;
+
+    // Bên nào có timestamp mới hơn thì thắng
+    if (rTime && compareIso(rTime, lTime) > 0) {
+      const col = SYNCABLE_KEY_TO_COLUMN[key];
+      const dbVal =
+        typeof rVal === 'boolean' ? (rVal ? 1 : 0) : (rVal as string | number | null);
+      updates.push(`${col} = ?`);
+      params.push(dbVal);
+      mergedTs[key] = rTime;
+      fieldsUpdated++;
+    }
+  }
+
+  if (fieldsUpdated > 0) {
+    updates.push('settings_updated_at_json = ?', 'updated_at = ?');
+    params.push(JSON.stringify(mergedTs), nowIso);
+    db.prepare(`UPDATE app_settings SET ${updates.join(', ')} WHERE id = 1`).run(
+      ...params
+    );
+  }
+
+  return fieldsUpdated;
+}
+
+function replacePhrasesForSentence(
+  db: DatabaseSync,
+  sentenceId: number,
+  lang: Language,
+  phrases: SyncBackupPhrase[],
+  vocabIdMap: Map<string, number>
+): void {
+  db.prepare('DELETE FROM sentence_phrases WHERE sentence_id = ?').run(sentenceId);
+  const insertStmt = db.prepare(
+    `INSERT INTO sentence_phrases (
+       sentence_id, vocab_id, color_slot,
+       vi_highlight_text, vi_start_idx, vi_end_idx,
+       target_phrase_text, target_word_indices_json
+     ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+  );
+  for (const p of phrases) {
+    const vocabKey = p.vocabBaseTargetNorm
+      ? `${p.vocabLang ?? lang}::${p.vocabBaseTargetNorm}`
+      : null;
+    const vocabId = vocabKey ? (vocabIdMap.get(vocabKey) ?? null) : null;
+    insertStmt.run(
+      sentenceId,
+      vocabId,
+      p.colorSlot,
+      p.viHighlightText,
+      p.viStartIdx,
+      p.viEndIdx,
+      p.targetPhraseText,
+      JSON.stringify(p.targetWordIndices)
+    );
+  }
+}
+
+function applySrsToSentence(db: DatabaseSync, sentenceId: number, srs: SrsState): void {
+  db.prepare(
+    `UPDATE sentences
+     SET status = ?,
+         memory_level = ?,
+         repetition_count = ?,
+         interval_days = ?,
+         ease_factor = ?,
+         lapse_count = ?,
+         last_reviewed_at = ?,
+         next_review_at = ?
+     WHERE id = ?`
+  ).run(
+    srs.status,
+    srs.memoryLevel,
+    srs.repetitionCount,
+    srs.intervalDays,
+    srs.easeFactor,
+    srs.lapseCount,
+    srs.lastReviewedAt,
+    srs.nextReviewAt,
+    sentenceId
+  );
+}
+
+function replaySrsForSentence(
+  db: DatabaseSync,
+  sentenceId: number,
+  createdAtIso: string
+): SrsState {
+  const logs = db
+    .prepare(
+      `SELECT reviewed_at, grade, log_uid
+       FROM review_logs
+       WHERE sentence_id = ?
+       ORDER BY reviewed_at ASC, log_uid ASC`
+    )
+    .all(sentenceId) as Array<{
+    reviewed_at: string;
+    grade: number;
+    log_uid: string | null;
+  }>;
+
+  const startDate = new Date(createdAtIso);
+  let state = createInitialSrsState(
+    Number.isFinite(startDate.getTime()) ? startDate : new Date()
+  );
+
+  for (const log of logs) {
+    const reviewDate = new Date(log.reviewed_at);
+    const grade = Math.min(4, Math.max(1, Number(log.grade))) as ReviewGrade;
+    state = calculateNextSrsState(
+      state,
+      grade,
+      Number.isFinite(reviewDate.getTime()) ? reviewDate : new Date()
+    );
+  }
+
+  applySrsToSentence(db, sentenceId, state);
+  return state;
+}
+
+/**
+ * Hợp nhất hoặc khôi phục gói Backup/Sync vào SQLite trong **1 Transaction duy nhất**.
+ */
+export function mergeBackupIntoDb(
+  db: DatabaseSync,
+  remoteInput: SyncBackupPayload,
+  options: { mode?: 'merge' | 'replace' } = {},
+  now: Date = new Date()
+): SyncMergeResultDTO {
+  const remote = validateBackupPayload(remoteInput);
+  const mode = options.mode ?? 'merge';
+  const nowIso = now.toISOString();
+
+  return withTransaction(db, () => {
+    const result: SyncMergeResultDTO = {
+      mode,
+      settingsFieldsUpdated: 0,
+      vocabInserted: 0,
+      sentencesInserted: 0,
+      sentencesUpdated: 0,
+      sentencesSoftDeleted: 0,
+      reviewLogsInserted: 0,
+      srsReplayedCount: 0,
+    };
+
+    if (mode === 'replace') {
+      db.exec('DELETE FROM review_logs;');
+      db.exec('DELETE FROM sentence_phrases;');
+      db.exec('DELETE FROM sentences;');
+      db.exec('DELETE FROM vocab_items;');
+
+      // Cập nhật cài đặt syncable (giữ nguyên device_id, device_name, sync_folder_path, auto_sync_enabled)
+      const s = remote.settings;
+      db.prepare(
+        `UPDATE app_settings
+         SET display_name = ?,
+             default_lang = ?,
+             study_goal_note = ?,
+             daily_new_limit_en = ?,
+             daily_new_limit_fr = ?,
+             daily_review_limit_en = ?,
+             daily_review_limit_fr = ?,
+             require_due_before_new = ?,
+             requeue_mode = ?,
+             day_reset_hour = ?,
+             tts_rate = ?,
+             settings_updated_at_json = ?,
+             updated_at = ?
+         WHERE id = 1`
+      ).run(
+        s.displayName ?? 'Bạn',
+        s.defaultLang === 'fr' ? 'fr' : 'en',
+        s.studyGoalNote ?? null,
+        Number(s.dailyNewLimitEn ?? 15),
+        Number(s.dailyNewLimitFr ?? 15),
+        Number(s.dailyReviewLimitEn ?? 0),
+        Number(s.dailyReviewLimitFr ?? 0),
+        s.requireDueBeforeNew === false ? 0 : 1,
+        s.requeueMode === 'before_new_cards' ? 'before_new_cards' : 'end_of_session',
+        Number(s.dayResetHour ?? 4),
+        Number(s.ttsRate ?? 1.0),
+        JSON.stringify(s.settingsUpdatedAt ?? {}),
+        nowIso
+      );
+      result.settingsFieldsUpdated = Object.keys(SYNCABLE_KEY_TO_COLUMN).length;
+    } else {
+      result.settingsFieldsUpdated = mergeSettingsLww(db, remote, nowIso);
+    }
+
+    // 1. Upsert vocab_items
+    const vocabIdMap = new Map<string, number>();
+    const existingVocab = db
+      .prepare('SELECT id, lang, base_target_norm FROM vocab_items')
+      .all() as Array<{ id: number; lang: Language; base_target_norm: string }>;
+    for (const v of existingVocab) {
+      vocabIdMap.set(`${v.lang}::${v.base_target_norm}`, Number(v.id));
+    }
+
+    const insertVocabStmt = db.prepare(
+      `INSERT INTO vocab_items (lang, item_type, base_target, base_target_norm, base_vi, created_at)
+       VALUES (?, ?, ?, ?, ?, ?)`
+    );
+    for (const v of remote.vocabItems) {
+      const key = `${v.lang}::${v.baseTargetNorm}`;
+      if (!vocabIdMap.has(key)) {
+        const res = insertVocabStmt.run(
+          v.lang,
+          v.itemType === 'WORD' ? 'WORD' : 'PHRASE',
+          v.baseTarget,
+          v.baseTargetNorm,
+          v.baseVi,
+          v.createdAt || nowIso
+        );
+        vocabIdMap.set(key, Number(res.lastInsertRowid));
+        result.vocabInserted++;
+      }
+    }
+
+    // 2. Match & merge sentences
+    const localRows = db
+      .prepare('SELECT * FROM sentences')
+      .all() as unknown as DbSentenceRow[];
+
+    const localBySyncUid = new Map<string, DbSentenceRow>();
+    const localByExtId = new Map<string, DbSentenceRow>();
+    const localByTargetDedup = new Map<string, DbSentenceRow>();
+
+    for (const row of localRows) {
+      if (row.sync_uid) localBySyncUid.set(row.sync_uid, row);
+      if (row.external_id) {
+        localByExtId.set(`${row.lang}::${row.external_id}::${row.sentence_role}`, row);
+      }
+      localByTargetDedup.set(row.target_dedup_key, row);
+    }
+
+    // Maps remote sentenceSyncUid -> local sentenceId
+    const syncUidToLocalId = new Map<string, number>();
+    const remoteSentenceMap = new Map<string, SyncBackupSentence>();
+    const localSentenceCreatedAt = new Map<number, string>();
+    const localSentenceLastReviewed = new Map<number, string | null>();
+    const affectedPairGroups = new Set<string>();
+
+    // Track local existing log_uids per sentence before inserting remote logs
+    const existingLogUidsBySentence = new Map<number, Set<string>>();
+    const allLocalLogs = db
+      .prepare('SELECT sentence_id, log_uid FROM review_logs WHERE log_uid IS NOT NULL')
+      .all() as Array<{ sentence_id: number; log_uid: string }>;
+    const allLocalLogUidSet = new Set<string>();
+    for (const l of allLocalLogs) {
+      const sid = Number(l.sentence_id);
+      const set = existingLogUidsBySentence.get(sid) ?? new Set<string>();
+      set.add(l.log_uid);
+      existingLogUidsBySentence.set(sid, set);
+      allLocalLogUidSet.add(l.log_uid);
+    }
+
+    const insertSentenceStmt = db.prepare(
+      `INSERT INTO sentences (
+         sync_uid, external_id, lang, sentence_role, has_answer, pair_group_id, pair_order,
+         vi_text, target_text, tokens_json, target_dedup_key, vi_dedup_key,
+         content_hash, search_norm, note,
+         status, memory_level, repetition_count, interval_days, ease_factor, lapse_count,
+         created_at, last_reviewed_at, next_review_at,
+         content_updated_at, deleted_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    const insertedRemoteOnlySentenceIds = new Set<number>();
+
+    for (const rs of remote.sentences) {
+      remoteSentenceMap.set(rs.syncUid, rs);
+
+      const matchedLocal =
+        localBySyncUid.get(rs.syncUid) ??
+        (rs.externalId
+          ? localByExtId.get(`${rs.lang}::${rs.externalId}::${rs.sentenceRole}`)
+          : undefined) ??
+        localByTargetDedup.get(rs.targetDedupKey);
+
+      if (!matchedLocal) {
+        const res = insertSentenceStmt.run(
+          rs.syncUid,
+          rs.externalId,
+          rs.lang,
+          rs.sentenceRole,
+          rs.hasAnswer ? 1 : 0,
+          rs.pairGroupId,
+          rs.pairOrder,
+          rs.viText,
+          rs.targetText,
+          JSON.stringify(rs.tokens),
+          rs.targetDedupKey,
+          rs.viDedupKey,
+          rs.contentHash,
+          rs.searchNorm,
+          rs.note,
+          rs.status,
+          rs.memoryLevel,
+          rs.repetitionCount,
+          rs.intervalDays,
+          rs.easeFactor,
+          rs.lapseCount,
+          rs.createdAt || nowIso,
+          rs.lastReviewedAt,
+          rs.nextReviewAt || nowIso,
+          rs.contentUpdatedAt ?? rs.createdAt ?? nowIso,
+          rs.deletedAt ?? null
+        );
+        const newId = Number(res.lastInsertRowid);
+        replacePhrasesForSentence(db, newId, rs.lang, rs.phrases ?? [], vocabIdMap);
+        syncUidToLocalId.set(rs.syncUid, newId);
+        localSentenceCreatedAt.set(newId, rs.createdAt || nowIso);
+        localSentenceLastReviewed.set(newId, rs.lastReviewedAt ?? null);
+        insertedRemoteOnlySentenceIds.add(newId);
+        if (rs.pairGroupId) affectedPairGroups.add(rs.pairGroupId);
+        result.sentencesInserted++;
+        continue;
+      }
+
+      const localId = Number(matchedLocal.id);
+      syncUidToLocalId.set(rs.syncUid, localId);
+      localSentenceCreatedAt.set(localId, matchedLocal.created_at);
+      localSentenceLastReviewed.set(localId, matchedLocal.last_reviewed_at ?? null);
+
+      if (matchedLocal.pair_group_id) affectedPairGroups.add(matchedLocal.pair_group_id);
+      if (rs.pairGroupId) affectedPairGroups.add(rs.pairGroupId);
+
+      // Content merge theo `content_updated_at`
+      const remoteContentTime = rs.contentUpdatedAt ?? rs.createdAt;
+      const localContentTime = matchedLocal.content_updated_at ?? matchedLocal.created_at;
+      if (compareIso(remoteContentTime, localContentTime) > 0) {
+        db.prepare(
+          `UPDATE sentences
+           SET external_id = COALESCE(?, external_id),
+               sentence_role = ?,
+               has_answer = ?,
+               pair_group_id = ?,
+               pair_order = ?,
+               vi_text = ?,
+               target_text = ?,
+               tokens_json = ?,
+               target_dedup_key = ?,
+               vi_dedup_key = ?,
+               content_hash = ?,
+               search_norm = ?,
+               note = ?,
+               content_updated_at = ?
+           WHERE id = ?`
+        ).run(
+          rs.externalId,
+          rs.sentenceRole,
+          rs.hasAnswer ? 1 : 0,
+          rs.pairGroupId,
+          rs.pairOrder,
+          rs.viText,
+          rs.targetText,
+          JSON.stringify(rs.tokens),
+          rs.targetDedupKey,
+          rs.viDedupKey,
+          rs.contentHash,
+          rs.searchNorm,
+          rs.note,
+          remoteContentTime,
+          localId
+        );
+        replacePhrasesForSentence(db, localId, rs.lang, rs.phrases ?? [], vocabIdMap);
+        result.sentencesUpdated++;
+      }
+
+      // Soft-delete merge: không hồi sinh câu đã xóa nếu `deleted_at >= content_updated_at` của bên kia
+      if (rs.deletedAt && !matchedLocal.deleted_at) {
+        if (compareIso(rs.deletedAt, localContentTime) >= 0) {
+          db.prepare('UPDATE sentences SET deleted_at = ? WHERE id = ?').run(
+            rs.deletedAt,
+            localId
+          );
+          result.sentencesSoftDeleted++;
+        }
+      }
+    }
+
+    // 3. Append-only union review_logs theo log_uid
+    const remoteLogUidsByLocalSentence = new Map<number, Set<string>>();
+    const sentencesWithNewRemoteLogs = new Set<number>();
+
+    const insertLogStmt = db.prepare(
+      `INSERT OR IGNORE INTO review_logs (
+         sentence_id, reviewed_at, grade, hints_used_count, wrong_words_json, duration_ms,
+         log_uid, device_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    );
+
+    for (const rl of remote.reviewLogs) {
+      const localSid = syncUidToLocalId.get(rl.sentenceSyncUid);
+      if (localSid === undefined) continue;
+
+      const rSet = remoteLogUidsByLocalSentence.get(localSid) ?? new Set<string>();
+      rSet.add(rl.logUid);
+      remoteLogUidsByLocalSentence.set(localSid, rSet);
+
+      if (!allLocalLogUidSet.has(rl.logUid)) {
+        insertLogStmt.run(
+          localSid,
+          rl.reviewedAt,
+          rl.grade,
+          Math.max(0, rl.hintsUsedCount),
+          JSON.stringify(rl.wrongWords ?? []),
+          Math.max(0, rl.durationMs),
+          rl.logUid,
+          rl.deviceId ?? remote.deviceId ?? null
+        );
+        allLocalLogUidSet.add(rl.logUid);
+        sentencesWithNewRemoteLogs.add(localSid);
+        result.reviewLogsInserted++;
+      }
+    }
+
+    // 4. Resolution trạng thái SRS
+    for (const [remoteSyncUid, rs] of remoteSentenceMap.entries()) {
+      const localSid = syncUidToLocalId.get(remoteSyncUid);
+      if (localSid === undefined) continue;
+      if (insertedRemoteOnlySentenceIds.has(localSid)) continue;
+
+      const localLogSet = existingLogUidsBySentence.get(localSid) ?? new Set<string>();
+      const remoteLogSet = remoteLogUidsByLocalSentence.get(localSid) ?? new Set<string>();
+
+      let hasLocalOnlyLog = false;
+      for (const uid of localLogSet) {
+        if (!remoteLogSet.has(uid)) {
+          hasLocalOnlyLog = true;
+          break;
+        }
+      }
+      const hasNewRemoteLog = sentencesWithNewRemoteLogs.has(localSid);
+
+      if (hasLocalOnlyLog && hasNewRemoteLog) {
+        // Cả 2 máy đều có log mới -> Replay hàm thuần `calculateNextSrsState` để đạt trạng thái tất định
+        const createdAt = localSentenceCreatedAt.get(localSid) ?? nowIso;
+        replaySrsForSentence(db, localSid, createdAt);
+        result.srsReplayedCount++;
+      } else if (hasNewRemoteLog) {
+        const localLast = localSentenceLastReviewed.get(localSid) ?? null;
+        if (compareIso(rs.lastReviewedAt, localLast) >= 0) {
+          applySrsToSentence(db, localSid, {
+            status: rs.status,
+            memoryLevel: rs.memoryLevel,
+            repetitionCount: rs.repetitionCount,
+            intervalDays: rs.intervalDays,
+            easeFactor: rs.easeFactor,
+            lapseCount: rs.lapseCount,
+            lastReviewedAt: rs.lastReviewedAt,
+            nextReviewAt: rs.nextReviewAt,
+          });
+        }
+      }
+    }
+
+    // 5. Đồng bộ lại next_review_at = MIN cho các cặp Hỏi-Đáp bị ảnh hưởng
+    for (const pairGroupId of affectedPairGroups) {
+      syncPairNextReviewAt(db, pairGroupId);
+    }
+
+    return result;
+  });
+}
+
+export function isLocalOnlySettingField(field: string): boolean {
+  return [
+    'deviceId',
+    'deviceName',
+    'syncFolderPath',
+    'autoSyncEnabled',
+    'autoSyncIntervalMinutes',
+  ].includes(field);
+}
+
+export type _Unused = AppSettingsDTO;

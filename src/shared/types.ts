@@ -96,6 +96,9 @@ export interface SentenceCardDTO {
   createdAt: string;
   lastReviewedAt: string | null;
   nextReviewAt: string;
+  syncUid?: string | null;
+  contentUpdatedAt?: string | null;
+  deletedAt?: string | null;
 }
 
 export interface LanguageStatsItem {
@@ -174,3 +177,221 @@ export interface ReviewSubmitResponseDTO {
 }
 
 export type SentenceFilterMode = 'all' | 'due' | 'unanswered_questions' | 'paired';
+
+export type RequeueMode = 'end_of_session' | 'before_new_cards';
+
+export type SyncableSettingKey =
+  | 'displayName'
+  | 'defaultLang'
+  | 'studyGoalNote'
+  | 'dailyNewLimitEn'
+  | 'dailyNewLimitFr'
+  | 'dailyReviewLimitEn'
+  | 'dailyReviewLimitFr'
+  | 'requireDueBeforeNew'
+  | 'requeueMode'
+  | 'dayResetHour'
+  | 'ttsRate';
+
+export interface AppSettingsDTO {
+  profileId: string;
+  deviceId: string;
+  deviceName: string;
+  displayName: string;
+  defaultLang: Language;
+  studyGoalNote: string | null;
+
+  dailyNewLimitEn: number;
+  dailyNewLimitFr: number;
+  dailyReviewLimitEn: number;
+  dailyReviewLimitFr: number;
+
+  requireDueBeforeNew: boolean;
+  requeueMode: RequeueMode;
+  dayResetHour: number;
+  ttsRate: number;
+
+  syncFolderPath: string | null;
+  autoSyncEnabled: boolean;
+  autoSyncIntervalMinutes: number;
+  lastSyncedRevision: number;
+  lastSyncedAt: string | null;
+  hasPendingChanges: boolean;
+
+  settingsUpdatedAt: Partial<Record<SyncableSettingKey, string>>;
+  updatedAt: string;
+}
+
+export interface UpdateSettingsRequestDTO {
+  deviceName?: string;
+  displayName?: string;
+  defaultLang?: Language;
+  studyGoalNote?: string | null;
+  dailyNewLimitEn?: number;
+  dailyNewLimitFr?: number;
+  dailyReviewLimitEn?: number;
+  dailyReviewLimitFr?: number;
+  requireDueBeforeNew?: boolean;
+  requeueMode?: RequeueMode;
+  dayResetHour?: number;
+  ttsRate?: number;
+  syncFolderPath?: string | null;
+  autoSyncEnabled?: boolean;
+  autoSyncIntervalMinutes?: number;
+}
+
+export interface TodayLangProgressDTO {
+  learnedNewToday: number;
+  dailyNewLimit: number;
+  remainingNew: number | null;
+  reviewedToday: number;
+  dailyReviewLimit: number;
+}
+
+export interface TodayProgressDTO {
+  en: TodayLangProgressDTO;
+  fr: TodayLangProgressDTO;
+}
+
+export interface SettingsResponseDTO {
+  settings: AppSettingsDTO;
+  todayProgress: TodayProgressDTO;
+}
+
+export interface SyncMeta {
+  schemaVersion: number;
+  profileId: string;
+  revision: number;
+  updatedAt: string;
+  deviceId: string;
+  deviceName: string;
+  contentHash: string;
+}
+
+export interface SyncBackupSettings {
+  displayName: string;
+  defaultLang: Language;
+  studyGoalNote: string | null;
+  dailyNewLimitEn: number;
+  dailyNewLimitFr: number;
+  dailyReviewLimitEn: number;
+  dailyReviewLimitFr: number;
+  requireDueBeforeNew: boolean;
+  requeueMode: RequeueMode;
+  dayResetHour: number;
+  ttsRate: number;
+  settingsUpdatedAt: Partial<Record<SyncableSettingKey, string>>;
+}
+
+export interface SyncBackupVocabItem {
+  lang: Language;
+  itemType: 'WORD' | 'PHRASE';
+  baseTarget: string;
+  baseTargetNorm: string;
+  baseVi: string;
+  createdAt: string;
+}
+
+export interface SyncBackupPhrase {
+  vocabLang?: Language;
+  vocabBaseTargetNorm?: string | null;
+  colorSlot: number;
+  viHighlightText: string;
+  viStartIdx: number;
+  viEndIdx: number;
+  targetPhraseText: string;
+  targetWordIndices: number[];
+}
+
+export interface SyncBackupSentence {
+  syncUid: string;
+  externalId: string | null;
+  lang: Language;
+  sentenceRole: SentenceRole;
+  hasAnswer: boolean;
+  pairGroupId: string | null;
+  pairOrder: 1 | 2;
+  viText: string;
+  targetText: string;
+  tokens: SentenceToken[];
+  targetDedupKey: string;
+  viDedupKey: string;
+  contentHash: string;
+  searchNorm: string;
+  note: string | null;
+  phrases: SyncBackupPhrase[];
+  status: StudyStatus;
+  memoryLevel: number;
+  repetitionCount: number;
+  intervalDays: number;
+  easeFactor: number;
+  lapseCount: number;
+  createdAt: string;
+  lastReviewedAt: string | null;
+  nextReviewAt: string;
+  contentUpdatedAt: string | null;
+  deletedAt: string | null;
+}
+
+export interface SyncBackupReviewLog {
+  logUid: string;
+  sentenceSyncUid: string;
+  reviewedAt: string;
+  grade: ReviewGrade;
+  hintsUsedCount: number;
+  wrongWords: string[];
+  durationMs: number;
+  deviceId: string | null;
+}
+
+export interface SyncBackupPayload {
+  schemaVersion: number;
+  exportedAt: string;
+  profileId: string;
+  deviceId: string;
+  deviceName: string;
+  settings: SyncBackupSettings;
+  vocabItems: SyncBackupVocabItem[];
+  sentences: SyncBackupSentence[];
+  reviewLogs: SyncBackupReviewLog[];
+}
+
+export interface SyncMergeResultDTO {
+  mode: 'merge' | 'replace';
+  settingsFieldsUpdated: number;
+  vocabInserted: number;
+  sentencesInserted: number;
+  sentencesUpdated: number;
+  sentencesSoftDeleted: number;
+  reviewLogsInserted: number;
+  srsReplayedCount: number;
+}
+
+export interface SyncStatusDTO {
+  configured: boolean;
+  syncFolderPath: string | null;
+  reachable: boolean;
+  hasRemoteData: boolean;
+  remoteMeta: SyncMeta | null;
+  localLastSyncedRevision: number;
+  localLastSyncedAt: string | null;
+  hasPendingChanges: boolean;
+  hasRemoteUpdate: boolean;
+  error?: string;
+}
+
+export interface SyncPullResponseDTO {
+  pulled: boolean;
+  remoteMeta: SyncMeta | null;
+  mergeResult: SyncMergeResultDTO | null;
+  settings: AppSettingsDTO;
+  todayProgress: TodayProgressDTO;
+}
+
+export interface SyncPushResponseDTO {
+  pushed: boolean;
+  pulledBeforePush: boolean;
+  remoteMeta: SyncMeta;
+  mergeResult: SyncMergeResultDTO | null;
+  settings: AppSettingsDTO;
+}

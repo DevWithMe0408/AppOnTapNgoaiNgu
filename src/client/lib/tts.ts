@@ -2,6 +2,17 @@ import type { Language } from '../../shared/types';
 import { toast } from './toast';
 
 let cachedVoices: SpeechSynthesisVoice[] = [];
+let configuredTtsRate = 1.0;
+
+export function setTtsRate(rate: number): void {
+  if (typeof rate === 'number' && Number.isFinite(rate)) {
+    configuredTtsRate = Math.min(1.5, Math.max(0.5, Number(rate.toFixed(2))));
+  }
+}
+
+export function getTtsRate(): number {
+  return configuredTtsRate;
+}
 
 function refreshVoices(): SpeechSynthesisVoice[] {
   if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
@@ -88,8 +99,16 @@ function normalizeForSpeech(rawText: string): string {
 /**
  * Đọc toàn bộ câu hoàn chỉnh — CHỈ gọi khi người dùng bấm nút Loa `🔊` (hoặc phím `Alt+S`) trong Khung Chữ Nhật Xanh.
  */
-export function speakFullSentence(fullTargetText: string, lang: Language): void {
-  speakInternal(normalizeForSpeech(fullTargetText), lang, 0.95);
+export function speakFullSentence(
+  fullTargetText: string,
+  lang: Language,
+  rateOverride?: number
+): void {
+  const rate =
+    typeof rateOverride === 'number' && Number.isFinite(rateOverride)
+      ? Math.min(1.5, Math.max(0.5, rateOverride))
+      : configuredTtsRate;
+  speakInternal(normalizeForSpeech(fullTargetText), lang, rate);
 }
 
 export const speakSentence = speakFullSentence;
@@ -98,13 +117,21 @@ export const speakSentence = speakFullSentence;
  * Đọc riêng 1 từ khi người dùng click chuột trực tiếp vào từ đó bên trong Khung Chữ Nhật Xanh.
  * Tự động gọt dấu câu mép ngoài (`, . ? ! « » "`) nhưng giữ nguyên dấu nháy/gạch nối bên trong (`l'école`, `Qu'est-ce`).
  */
-export function speakClickedWord(rawWordToken: string, lang: Language): void {
+export function speakClickedWord(
+  rawWordToken: string,
+  lang: Language,
+  rateOverride?: number
+): void {
   const cleaned = normalizeForSpeech(rawWordToken).replace(
     /^[,.;:?!()"«»“”„…—–\-]+|[,.;:?!()"«»“”„…—–\-]+$/g,
     ''
   );
   if (!cleaned) return;
-  speakInternal(cleaned, lang, 0.9);
+  const baseRate =
+    typeof rateOverride === 'number' && Number.isFinite(rateOverride)
+      ? Math.min(1.5, Math.max(0.5, rateOverride))
+      : configuredTtsRate;
+  speakInternal(cleaned, lang, Math.max(0.5, Number((baseRate * 0.95).toFixed(2))));
 }
 
 export const speakWord = speakClickedWord;

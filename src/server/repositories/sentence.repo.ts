@@ -25,8 +25,18 @@ import {
   parseSentenceWithPhrases,
   validatePhraseBrackets,
 } from '../../shared/phrase-parser';
-import { calculateNextSrsState, createInitialSrsState } from '../../shared/srs';
+import {
+  calculateNextSrsState,
+  createInitialSrsState,
+  getStudyDayStartIso,
+} from '../../shared/srs';
 import { withTransaction } from '../db';
+import {
+  countLearnedNewToday,
+  countReviewedToday,
+  getSettings,
+  markPendingChanges,
+} from './settings.repo';
 import { upsertVocabItem } from './vocab.repo';
 
 interface SentenceRow {
@@ -54,6 +64,9 @@ interface SentenceRow {
   created_at: string;
   last_reviewed_at: string | null;
   next_review_at: string;
+  sync_uid?: string | null;
+  content_updated_at?: string | null;
+  deleted_at?: string | null;
 }
 
 interface PhraseRow {
@@ -189,16 +202,21 @@ export function hydrateSentenceCards(
     createdAt: r.created_at,
     lastReviewedAt: r.last_reviewed_at ?? null,
     nextReviewAt: r.next_review_at,
+    syncUid: r.sync_uid ?? null,
+    contentUpdatedAt: r.content_updated_at ?? r.created_at,
+    deletedAt: r.deleted_at ?? null,
   }));
 }
 
 export function getSentenceById(
   db: DatabaseSync,
-  id: number
+  id: number,
+  includeDeleted: boolean = false
 ): SentenceCardDTO | null {
-  const row = db
-    .prepare('SELECT * FROM sentences WHERE id = ?')
-    .get(id) as unknown as SentenceRow | undefined;
+  const sql = includeDeleted
+    ? 'SELECT * FROM sentences WHERE id = ?'
+    : 'SELECT * FROM sentences WHERE id = ? AND deleted_at IS NULL';
+  const row = db.prepare(sql).get(id) as unknown as SentenceRow | undefined;
   if (!row) return null;
   return hydrateSentenceCards(db, [row])[0];
 }
@@ -255,6 +273,7 @@ function insertSingleCardRecord(
     params.note
   );
 
+  const syncUid = crypto.randomUUID();
   const res = db
     .prepare(
       `INSERT INTO sentences (
@@ -262,8 +281,9 @@ function insertSingleCardRecord(
          vi_text, target_text, tokens_json, target_dedup_key, vi_dedup_key,
          content_hash, search_norm, note,
          status, memory_level, repetition_count, interval_days, ease_factor, lapse_count,
-         created_at, last_reviewed_at, next_review_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         created_at, last_reviewed_at, next_review_at,
+         sync_uid, content_updated_at, deleted_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
     )
     .run(
       params.externalId,
@@ -288,7 +308,9 @@ function insertSingleCardRecord(
       initialSrs.lapseCount,
       nowIso,
       initialSrs.lastReviewedAt,
-      initialSrs.nextReviewAt
+      initialSrs.nextReviewAt,
+      syncUid,
+      nowIso
     );
 
   const sentenceId = Number(res.lastInsertRowid);
@@ -333,6 +355,7 @@ export function createSentences(
         note,
         now,
       });
+      markPendingChanges(db);
       return [getSentenceById(db, id)!];
     }
 
@@ -348,6 +371,7 @@ export function createSentences(
         note,
         now,
       });
+      markPendingChanges(db);
       return [getSentenceById(db, id)!];
     }
 
@@ -396,6 +420,7 @@ export function createSentences(
       now,
     });
 
+    markPendingChanges(db);
     return [getSentenceById(db, qId)!, getSentenceById(db, aId)!];
   });
 }
@@ -418,7 +443,7 @@ export function getLanguageStats(
            SUM(CASE WHEN status IN ('learning', 'review') AND next_review_at <= ? THEN 1 ELSE 0 END) AS dueCount,
            SUM(CASE WHEN sentence_role = 'QUESTION' AND has_answer = 0 THEN 1 ELSE 0 END) AS unansweredQuestionCount
          FROM sentences
-         WHERE lang = ? AND status != 'suspended'`
+         WHERE lang = ? AND status != 'suspended' AND deleted_at IS NULL`
       )
       .get(nowIso, lang) as {
       totalCount: number | null;
@@ -450,32 +475,68 @@ export function getLanguageStats(
 export function getStudyQueue(
   db: DatabaseSync,
   lang: Language,
-  newLimit: number = 20,
+  newLimit?: number,
   now: Date = new Date()
 ): SentenceCardDTO[] {
   const nowIso = now.toISOString();
+  const settings = getSettings(db);
+  const studyDayStartIso = getStudyDayStartIso(now, settings.dayResetHour);
 
-  const dueCandidates = db
+  const dailyNewLimit =
+    lang === 'fr' ? settings.dailyNewLimitFr : settings.dailyNewLimitEn;
+  const dailyReviewLimit =
+    lang === 'fr' ? settings.dailyReviewLimitFr : settings.dailyReviewLimitEn;
+
+  let effectiveNewLimit: number;
+  if (dailyNewLimit === 0) {
+    effectiveNewLimit =
+      newLimit !== undefined && Number.isFinite(newLimit)
+        ? Math.max(0, newLimit)
+        : 200;
+  } else {
+    const learnedNewToday = countLearnedNewToday(db, lang, studyDayStartIso);
+    const remainingNew = Math.max(0, dailyNewLimit - learnedNewToday);
+    effectiveNewLimit =
+      newLimit !== undefined && Number.isFinite(newLimit)
+        ? Math.min(remainingNew, Math.max(0, newLimit))
+        : remainingNew;
+  }
+
+  let dueCandidates = db
     .prepare(
       `SELECT id, pair_group_id
        FROM sentences
-       WHERE lang = ? AND status IN ('learning', 'review') AND next_review_at <= ?
+       WHERE lang = ?
+         AND deleted_at IS NULL
+         AND status IN ('learning', 'review')
+         AND next_review_at <= ?
        ORDER BY next_review_at ASC, pair_order ASC, id ASC`
     )
     .all(lang, nowIso) as Array<{ id: number; pair_group_id: string | null }>;
 
-  const newCandidates = db
-    .prepare(
-      `SELECT id, pair_group_id
-       FROM sentences
-       WHERE lang = ? AND status = 'new'
-       ORDER BY id ASC
-       LIMIT ?`
-    )
-    .all(lang, Math.max(0, newLimit)) as Array<{
-    id: number;
-    pair_group_id: string | null;
-  }>;
+  if (dailyReviewLimit > 0) {
+    const reviewedToday = countReviewedToday(db, lang, studyDayStartIso);
+    const remainingReview = Math.max(0, dailyReviewLimit - reviewedToday);
+    dueCandidates = dueCandidates.slice(0, remainingReview);
+  }
+
+  const newCandidates =
+    effectiveNewLimit > 0
+      ? (db
+          .prepare(
+            `SELECT id, pair_group_id
+             FROM sentences
+             WHERE lang = ?
+               AND deleted_at IS NULL
+               AND status = 'new'
+             ORDER BY id ASC
+             LIMIT ?`
+          )
+          .all(lang, effectiveNewLimit) as Array<{
+          id: number;
+          pair_group_id: string | null;
+        }>)
+      : [];
 
   const combined = [...dueCandidates, ...newCandidates];
   if (combined.length === 0) return [];
@@ -484,10 +545,12 @@ export function getStudyQueue(
   const seenIds = new Set<number>();
   const seenPairGroups = new Set<string>();
 
-  const getByIdStmt = db.prepare('SELECT * FROM sentences WHERE id = ?');
+  const getByIdStmt = db.prepare(
+    'SELECT * FROM sentences WHERE id = ? AND deleted_at IS NULL'
+  );
   const getByPairStmt = db.prepare(
     `SELECT * FROM sentences
-     WHERE lang = ? AND pair_group_id = ? AND status != 'suspended'
+     WHERE lang = ? AND pair_group_id = ? AND status != 'suspended' AND deleted_at IS NULL
      ORDER BY pair_order ASC, id ASC`
   );
 
@@ -529,14 +592,14 @@ export function syncPairNextReviewAt(
   db.prepare(
     `UPDATE sentences
      SET next_review_at = (
-       SELECT MIN(next_review_at) FROM sentences WHERE pair_group_id = ?
+       SELECT MIN(next_review_at) FROM sentences WHERE pair_group_id = ? AND deleted_at IS NULL
      )
-     WHERE pair_group_id = ?`
+     WHERE pair_group_id = ? AND deleted_at IS NULL`
   ).run(pairGroupId, pairGroupId);
 
   const minRow = db
     .prepare(
-      'SELECT MIN(next_review_at) AS minNext FROM sentences WHERE pair_group_id = ?'
+      'SELECT MIN(next_review_at) AS minNext FROM sentences WHERE pair_group_id = ? AND deleted_at IS NULL'
     )
     .get(pairGroupId) as { minNext: string | null } | undefined;
 
@@ -575,18 +638,23 @@ export function recordReview(
 
     const grade = payload.grade as ReviewGrade;
     const nextSrs = calculateNextSrsState(currentSrs, grade, now);
+    const settings = getSettings(db);
+    const logUid = crypto.randomUUID();
 
     db.prepare(
       `INSERT INTO review_logs (
-         sentence_id, reviewed_at, grade, hints_used_count, wrong_words_json, duration_ms
-       ) VALUES (?, ?, ?, ?, ?, ?)`
+         sentence_id, reviewed_at, grade, hints_used_count, wrong_words_json, duration_ms,
+         log_uid, device_id
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
     ).run(
       payload.sentenceId,
       now.toISOString(),
       grade,
       Math.max(0, payload.hintsUsedCount),
       JSON.stringify(payload.wrongWords ?? []),
-      Math.max(0, payload.durationMs)
+      Math.max(0, payload.durationMs),
+      logUid,
+      settings.deviceId
     );
 
     db.prepare(
@@ -621,6 +689,7 @@ export function recordReview(
       }
     }
 
+    markPendingChanges(db);
     const updatedCard = getSentenceById(db, payload.sentenceId)!;
     return {
       updatedCard,
@@ -687,14 +756,16 @@ export function attachAnswerToQuestion(
       hasAnswer: true,
     });
 
+    const nowIso = now.toISOString();
     db.prepare(
       `UPDATE sentences
        SET has_answer = 1,
            pair_group_id = ?,
            pair_order = 1,
-           content_hash = ?
+           content_hash = ?,
+           content_updated_at = ?
        WHERE id = ?`
-    ).run(pairGroupId, newQuestionHash, questionId);
+    ).run(pairGroupId, newQuestionHash, nowIso, questionId);
 
     const answerId = insertSingleCardRecord(db, {
       externalId: qCard.externalId,
@@ -709,6 +780,7 @@ export function attachAnswerToQuestion(
     });
 
     syncPairNextReviewAt(db, pairGroupId);
+    markPendingChanges(db);
 
     return {
       questionCard: getSentenceById(db, questionId)!,
@@ -779,6 +851,7 @@ export function updateSentenceContent(
       note
     );
 
+    const nowIso = now.toISOString();
     db.prepare(
       `UPDATE sentences
        SET vi_text = ?,
@@ -788,7 +861,8 @@ export function updateSentenceContent(
            vi_dedup_key = ?,
            content_hash = ?,
            search_norm = ?,
-           note = ?
+           note = ?,
+           content_updated_at = ?
        WHERE id = ?`
     ).run(
       parsed.cleanViText,
@@ -799,6 +873,7 @@ export function updateSentenceContent(
       contentHash,
       searchNorm,
       note,
+      nowIso,
       sentenceId
     );
 
@@ -810,9 +885,10 @@ export function updateSentenceContent(
       sentenceId,
       existing.lang,
       parsed,
-      now.toISOString()
+      nowIso
     );
 
+    markPendingChanges(db);
     return getSentenceById(db, sentenceId)!;
   });
 }
@@ -825,27 +901,33 @@ export function updateSentenceContent(
 export function deleteSentence(
   db: DatabaseSync,
   sentenceId: number,
-  deleteWholePair: boolean = false
+  deleteWholePair: boolean = false,
+  now: Date = new Date()
 ): boolean {
   return withTransaction(db, () => {
     const existing = getSentenceById(db, sentenceId);
     if (!existing) return false;
 
+    const nowIso = now.toISOString();
+
     if (existing.pairGroupId) {
       if (deleteWholePair) {
-        db.prepare('DELETE FROM sentences WHERE pair_group_id = ?').run(
-          existing.pairGroupId
-        );
+        db.prepare(
+          'UPDATE sentences SET deleted_at = ?, content_updated_at = ? WHERE pair_group_id = ? AND deleted_at IS NULL'
+        ).run(nowIso, nowIso, existing.pairGroupId);
+        markPendingChanges(db);
         return true;
       }
 
       const partners = db
         .prepare(
-          'SELECT * FROM sentences WHERE pair_group_id = ? AND id != ?'
+          'SELECT * FROM sentences WHERE pair_group_id = ? AND id != ? AND deleted_at IS NULL'
         )
         .all(existing.pairGroupId, sentenceId) as unknown as SentenceRow[];
 
-      db.prepare('DELETE FROM sentences WHERE id = ?').run(sentenceId);
+      db.prepare(
+        'UPDATE sentences SET deleted_at = ?, content_updated_at = ? WHERE id = ?'
+      ).run(nowIso, nowIso, sentenceId);
 
       for (const partner of partners) {
         const partnerCards = hydrateSentenceCards(db, [partner]);
@@ -878,21 +960,27 @@ export function deleteSentence(
                pair_order = 1,
                target_dedup_key = ?,
                vi_dedup_key = ?,
-               content_hash = ?
+               content_hash = ?,
+               content_updated_at = ?
            WHERE id = ?`
         ).run(
           nextRole,
           refreshedTargetDedup,
           refreshedViDedup,
           refreshedHash,
+          nowIso,
           pCard.id
         );
       }
 
+      markPendingChanges(db);
       return true;
     }
 
-    db.prepare('DELETE FROM sentences WHERE id = ?').run(sentenceId);
+    db.prepare(
+      'UPDATE sentences SET deleted_at = ?, content_updated_at = ? WHERE id = ?'
+    ).run(nowIso, nowIso, sentenceId);
+    markPendingChanges(db);
     return true;
   });
 }
@@ -914,7 +1002,7 @@ export function listSentences(
   query: ListSentencesQuery,
   now: Date = new Date()
 ): { items: SentenceCardDTO[]; total: number } {
-  const conditions: string[] = ['s.lang = ?'];
+  const conditions: string[] = ['s.lang = ?', 's.deleted_at IS NULL'];
   const params: Array<string | number> = [query.lang];
 
   const filter = query.filter ?? 'all';
@@ -954,7 +1042,7 @@ export function listSentences(
     .prepare(
       `SELECT s.*,
          COALESCE(
-           (SELECT MAX(s2.id) FROM sentences s2 WHERE s2.pair_group_id = s.pair_group_id),
+           (SELECT MAX(s2.id) FROM sentences s2 WHERE s2.pair_group_id = s.pair_group_id AND s2.deleted_at IS NULL),
            s.id
          ) AS group_sort_id
        FROM sentences s

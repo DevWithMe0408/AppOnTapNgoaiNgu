@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
@@ -26,6 +27,7 @@ import {
   insertPhrasesAndVocab,
   syncPairNextReviewAt,
 } from '../repositories/sentence.repo';
+import { markPendingChanges } from '../repositories/settings.repo';
 
 export const MASTER_CSV_PATH = path.join(
   PROJECT_ROOT,
@@ -771,6 +773,7 @@ function insertNewSentenceInImport(
     params.note
   );
 
+  const syncUid = crypto.randomUUID();
   const res = db
     .prepare(
       `INSERT INTO sentences (
@@ -778,8 +781,9 @@ function insertNewSentenceInImport(
          vi_text, target_text, tokens_json, target_dedup_key, vi_dedup_key,
          content_hash, search_norm, note,
          status, memory_level, repetition_count, interval_days, ease_factor, lapse_count,
-         created_at, last_reviewed_at, next_review_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         created_at, last_reviewed_at, next_review_at,
+         sync_uid, content_updated_at, deleted_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`
     )
     .run(
       params.externalId,
@@ -804,7 +808,9 @@ function insertNewSentenceInImport(
       srs.lapseCount,
       nowIso,
       srs.lastReviewedAt,
-      srs.nextReviewAt
+      srs.nextReviewAt,
+      syncUid,
+      nowIso
     );
 
   const id = Number(res.lastInsertRowid);
@@ -871,7 +877,8 @@ function updateExistingSentencePreservingSrs(
          vi_dedup_key = ?,
          content_hash = ?,
          search_norm = ?,
-         note = ?
+         note = ?,
+         content_updated_at = ?
      WHERE id = ?`
   ).run(
     params.externalId,
@@ -887,6 +894,7 @@ function updateExistingSentencePreservingSrs(
     contentHash,
     searchNorm,
     params.note,
+    params.nowIso,
     sentenceId
   );
 
@@ -1149,6 +1157,10 @@ export function commitImportRows(
         updatedCount += 1;
         vocabUpsertedCount += res.vocabCount;
       }
+    }
+
+    if (insertedCount > 0 || updatedCount > 0) {
+      markPendingChanges(db);
     }
 
     return {

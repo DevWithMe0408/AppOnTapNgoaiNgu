@@ -8,6 +8,13 @@ import type {
   ReviewSubmitResponseDTO,
   SentenceCardDTO,
   SentenceFilterMode,
+  SettingsResponseDTO,
+  SyncBackupPayload,
+  SyncMergeResultDTO,
+  SyncPullResponseDTO,
+  SyncPushResponseDTO,
+  SyncStatusDTO,
+  UpdateSettingsRequestDTO,
 } from '../../shared/types';
 import { toast } from './toast';
 
@@ -102,10 +109,14 @@ export const api = {
 
   getStudyQueue(
     lang: Language,
-    newLimit = 25
+    newLimit?: number
   ): Promise<{ cards: SentenceCardDTO[] }> {
+    const qs = new URLSearchParams({ lang });
+    if (typeof newLimit === 'number' && Number.isFinite(newLimit)) {
+      qs.set('newLimit', String(newLimit));
+    }
     return requestJson<{ cards: SentenceCardDTO[] }>(
-      `/api/study/queue?lang=${lang}&newLimit=${newLimit}`
+      `/api/study/queue?${qs.toString()}`
     );
   },
 
@@ -225,6 +236,63 @@ export const api = {
     >('/api/import/sync-master', {
       method: 'POST',
     });
+  },
+
+  getSettings(options?: { silentErrorToast?: boolean }): Promise<SettingsResponseDTO> {
+    return requestJson<SettingsResponseDTO>('/api/settings', undefined, options);
+  },
+
+  updateSettings(patch: UpdateSettingsRequestDTO): Promise<SettingsResponseDTO> {
+    return requestJson<SettingsResponseDTO>('/api/settings', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+  },
+
+  async exportBackup(): Promise<{ filename: string; blob: Blob }> {
+    const res = await fetch('/api/sync/export');
+    if (!res.ok) {
+      throw new ApiRequestError(`Không thể xuất file backup (HTTP ${res.status})`);
+    }
+    const disposition = res.headers.get('content-disposition') ?? '';
+    const match = /filename="([^"]+)"/.exec(disposition);
+    const filename = match?.[1] ?? 'backup-apphocngoaingu.json';
+    const blob = await res.blob();
+    return { filename, blob };
+  },
+
+  importBackup(
+    data: SyncBackupPayload,
+    mode: 'merge' | 'replace'
+  ): Promise<
+    { ok: boolean; mergeResult: SyncMergeResultDTO } & SettingsResponseDTO
+  > {
+    return requestJson<
+      { ok: boolean; mergeResult: SyncMergeResultDTO } & SettingsResponseDTO
+    >('/api/sync/import', {
+      method: 'POST',
+      body: JSON.stringify({ mode, data }),
+    });
+  },
+
+  getSyncStatus(options?: { silentErrorToast?: boolean }): Promise<SyncStatusDTO> {
+    return requestJson<SyncStatusDTO>('/api/sync/status', undefined, options);
+  },
+
+  pullSync(options?: { silentErrorToast?: boolean }): Promise<SyncPullResponseDTO> {
+    return requestJson<SyncPullResponseDTO>(
+      '/api/sync/pull',
+      { method: 'POST' },
+      options
+    );
+  },
+
+  pushSync(options?: { silentErrorToast?: boolean }): Promise<SyncPushResponseDTO> {
+    return requestJson<SyncPushResponseDTO>(
+      '/api/sync/push',
+      { method: 'POST' },
+      options
+    );
   },
 };
 

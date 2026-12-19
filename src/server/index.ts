@@ -6,6 +6,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { closeDefaultDb, getDefaultDb, PROJECT_ROOT } from './db';
 import { createImportRoutes } from './routes/import.routes';
 import { createSentenceRoutes } from './routes/sentence.routes';
+import { createSettingsSyncRoutes } from './routes/settings-sync.routes';
 import { createStudyRoutes } from './routes/study.routes';
 import { MASTER_CSV_PATH, syncImportFile } from './services/importer.service';
 
@@ -63,6 +64,7 @@ export function createApp(options: CreateAppOptions = {}): Hono {
   api.route('/', createStudyRoutes(getDb));
   api.route('/', createSentenceRoutes(getDb));
   api.route('/', createImportRoutes(getDb, options.masterFilePath));
+  api.route('/', createSettingsSyncRoutes(getDb));
 
   // Quản lý vòng đời cửa sổ Edge Desktop App Mode để đóng DB sạch cho OneDrive.
   // Lưu ý quan trọng: Khi cửa sổ bị che khuất, thu nhỏ hoặc đang mở hộp thoại Chọn File của Windows,

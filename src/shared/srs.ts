@@ -6,6 +6,31 @@ export function addDaysIso(baseDate: Date, days: number): string {
   return new Date(baseDate.getTime() + days * DAY_MS).toISOString();
 }
 
+/**
+ * Tính mốc bắt đầu của "ngày học" hiện tại theo giờ local của máy và `dayResetHour` (0–23, mặc định 4h sáng).
+ * - Nếu giờ hiện tại < dayResetHour -> lấy dayResetHour:00 của ngày hôm trước.
+ * - Nếu giờ hiện tại >= dayResetHour -> lấy dayResetHour:00 của ngày hôm nay.
+ */
+export function getStudyDayStartIso(
+  now: Date = new Date(),
+  dayResetHour: number = 4
+): string {
+  const clampedHour = Math.min(23, Math.max(0, Math.floor(dayResetHour)));
+  const start = new Date(
+    now.getFullYear(),
+    now.getMonth(),
+    now.getDate(),
+    clampedHour,
+    0,
+    0,
+    0
+  );
+  if (now.getHours() < clampedHour) {
+    start.setDate(start.getDate() - 1);
+  }
+  return start.toISOString();
+}
+
 export function didUseHintOnFocusPhrase(
   revealedIndices: Iterable<number>,
   phrases: PhraseHighlight[]
