@@ -1,5 +1,9 @@
-import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import {
+  generateShortHex,
+  generateUuid,
+  type SqlDatabasePort,
+  withTransaction,
+} from '../../shared/sql-port';
 import type {
   Language,
   LanguageStatsDTO,
@@ -30,7 +34,6 @@ import {
   createInitialSrsState,
   getStudyDayStartIso,
 } from '../../shared/srs';
-import { withTransaction } from '../db';
 import {
   countLearnedNewToday,
   countReviewedToday,
@@ -84,11 +87,11 @@ interface PhraseRow {
 }
 
 export function generatePairGroupId(prefix = 'QA'): string {
-  return `${prefix}_${Date.now().toString(36)}_${crypto.randomBytes(3).toString('hex')}`;
+  return `${prefix}_${Date.now().toString(36)}_${generateShortHex(3)}`;
 }
 
 export function insertPhrasesAndVocab(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   sentenceId: number,
   lang: Language,
   parsed: ParsedSentencePayload,
@@ -144,7 +147,7 @@ export function insertPhrasesAndVocab(
 }
 
 export function hydrateSentenceCards(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   rows: SentenceRow[]
 ): SentenceCardDTO[] {
   if (rows.length === 0) return [];
@@ -209,7 +212,7 @@ export function hydrateSentenceCards(
 }
 
 export function getSentenceById(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   id: number,
   includeDeleted: boolean = false
 ): SentenceCardDTO | null {
@@ -235,7 +238,7 @@ export interface CreateSentenceInput {
 }
 
 function insertSingleCardRecord(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   params: {
     externalId: string | null;
     lang: Language;
@@ -273,7 +276,7 @@ function insertSingleCardRecord(
     params.note
   );
 
-  const syncUid = crypto.randomUUID();
+  const syncUid = generateUuid();
   const res = db
     .prepare(
       `INSERT INTO sentences (
@@ -322,7 +325,7 @@ function insertSingleCardRecord(
  * Tạo mới câu đơn (`STANDALONE`), câu hỏi chưa có câu trả lời (`QUESTION_ONLY`), hoặc cặp Hỏi–Đáp (`QA_PAIR`).
  */
 export function createSentences(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   input: CreateSentenceInput,
   now: Date = new Date()
 ): SentenceCardDTO[] {
@@ -429,7 +432,7 @@ export function createSentences(
  * Thống kê độc lập cho Tiếng Anh (`en`) và Tiếng Pháp (`fr`).
  */
 export function getLanguageStats(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   now: Date = new Date()
 ): LanguageStatsDTO {
   const nowIso = now.toISOString();
@@ -473,7 +476,7 @@ export function getLanguageStats(
  *   `[Câu hỏi (pair_order = 1), Câu trả lời (pair_order = 2)]` xếp liền kề nhau, không bao giờ tách rời.
  */
 export function getStudyQueue(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   lang: Language,
   newLimit?: number,
   now: Date = new Date()
@@ -538,7 +541,9 @@ export function getStudyQueue(
         }>)
       : [];
 
-  const combined = [...dueCandidates, ...newCandidates];
+  const combined = settings.requireDueBeforeNew
+    ? [...dueCandidates, ...newCandidates]
+    : [...newCandidates, ...dueCandidates];
   if (combined.length === 0) return [];
 
   const orderedRows: SentenceRow[] = [];
@@ -586,7 +591,7 @@ export function getStudyQueue(
 }
 
 export function syncPairNextReviewAt(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   pairGroupId: string
 ): string | null {
   db.prepare(
@@ -613,7 +618,7 @@ export function syncPairNextReviewAt(
  * - Nếu thẻ thuộc `pair_group_id`, đồng bộ `next_review_at = MIN(next_review_at)` cho toàn bộ cặp.
  */
 export function recordReview(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   payload: ReviewSubmitRequestDTO,
   now: Date = new Date()
 ): ReviewSubmitResponseDTO {
@@ -639,7 +644,7 @@ export function recordReview(
     const grade = payload.grade as ReviewGrade;
     const nextSrs = calculateNextSrsState(currentSrs, grade, now);
     const settings = getSettings(db);
-    const logUid = crypto.randomUUID();
+    const logUid = generateUuid();
 
     db.prepare(
       `INSERT INTO review_logs (
@@ -704,7 +709,7 @@ export function recordReview(
  * nâng cấp thành Cặp Hỏi–Đáp hoàn chỉnh mà giữ nguyên 100% lịch sử SRS đã học của câu hỏi.
  */
 export function attachAnswerToQuestion(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   questionId: number,
   answerInput: {
     answerViText: string;
@@ -793,7 +798,7 @@ export function attachAnswerToQuestion(
  * Sửa nhanh nội dung hiển thị / highlight cụm / ghi chú của 1 câu mà bảo toàn 100% tiến độ SRS.
  */
 export function updateSentenceContent(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   sentenceId: number,
   input: {
     viText: string;
@@ -899,7 +904,7 @@ export function updateSentenceContent(
  * - Nếu xóa thẻ `QUESTION` của 1 cặp Q&A -> nếu `deleteWholePair = true` thì xóa cả cặp, ngược lại gỡ thẻ `ANSWER` còn lại thành `STANDALONE` để không bao giờ để lại `pair_group_id` mồ côi.
  */
 export function deleteSentence(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   sentenceId: number,
   deleteWholePair: boolean = false,
   now: Date = new Date()
@@ -998,7 +1003,7 @@ export interface ListSentencesQuery {
  * và luôn giữ các cặp Hỏi-Đáp hiển thị liền kề nhau (Câu hỏi -> Câu trả lời).
  */
 export function listSentences(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   query: ListSentencesQuery,
   now: Date = new Date()
 ): { items: SentenceCardDTO[]; total: number } {

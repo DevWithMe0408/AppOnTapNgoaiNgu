@@ -17,10 +17,13 @@ import type {
   Language,
   RequeueMode,
   SyncBackupPayload,
+  SyncProvider,
   TodayLangProgressDTO,
   TodayProgressDTO,
 } from '../../shared/types';
 import { api } from '../lib/api';
+import { isNativeAndroid } from '../lib/platform';
+import { uint8ToBase64 } from '../lib/sql-js-adapter';
 import { toast } from '../lib/toast';
 import { setTtsRate, speakFullSentence } from '../lib/tts';
 
@@ -87,6 +90,14 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [requeueMode, setRequeueMode] = useState<RequeueMode>('end_of_session');
   const [ttsRate, setLocalTtsRate] = useState(1.0);
 
+  const [syncProvider, setSyncProvider] = useState<SyncProvider>('none');
+  const [googleClientId, setGoogleClientId] = useState('');
+  const [googleClientSecret, setGoogleClientSecret] = useState('');
+  const [googleConnecting, setGoogleConnecting] = useState(false);
+  const [googleConnectedEmail, setGoogleConnectedEmail] = useState<string | null>(
+    null
+  );
+  const [downloadingCloud, setDownloadingCloud] = useState(false);
   const [syncFolderPath, setSyncFolderPath] = useState('');
   const [autoSyncEnabled, setAutoSyncEnabled] = useState(false);
   const [autoSyncIntervalMinutes, setAutoSyncIntervalMinutes] = useState(30);
@@ -116,10 +127,23 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setRequireDueBeforeNew(settings.requireDueBeforeNew);
     setRequeueMode(settings.requeueMode);
     setLocalTtsRate(settings.ttsRate);
+    setSyncProvider(settings.syncProvider ?? (settings.syncFolderPath ? 'local_folder' : 'none'));
+    setGoogleConnectedEmail(settings.googleAccountEmail ?? null);
     setSyncFolderPath(settings.syncFolderPath ?? '');
     setAutoSyncEnabled(settings.autoSyncEnabled);
     setAutoSyncIntervalMinutes(settings.autoSyncIntervalMinutes);
   }, [settings]);
+
+  useEffect(() => {
+    api
+      .getGoogleAuthStatus()
+      .then((res) => {
+        if (res.connected) {
+          setGoogleConnectedEmail(res.email);
+        }
+      })
+      .catch(() => {});
+  }, []);
 
   const handleSave = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -138,6 +162,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         requireDueBeforeNew,
         requeueMode,
         ttsRate: Math.min(1.5, Math.max(0.5, Number(ttsRate) || 1.0)),
+        syncProvider,
         syncFolderPath: syncFolderPath.trim() || null,
         autoSyncEnabled,
         autoSyncIntervalMinutes: Math.min(
@@ -155,19 +180,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     }
   };
 
+  const saveOrShareBlob = async (filename: string, blob: Blob) => {
+    if (isNativeAndroid()) {
+      const { Filesystem, Directory } = await import('@capacitor/filesystem');
+      const { Share } = await import('@capacitor/share');
+      const buf = new Uint8Array(await blob.arrayBuffer());
+      const written = await Filesystem.writeFile({
+        path: filename,
+        data: uint8ToBase64(buf),
+        directory: Directory.Cache,
+      });
+      await Share.share({
+        title: filename,
+        text: 'Bản sao lưu dữ liệu AppHocNgoaiNgu',
+        url: written.uri,
+        dialogTitle: 'Chia sẻ / Lưu file sao lưu .json',
+      });
+      return;
+    }
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  };
+
   const handleExport = async () => {
     setExporting(true);
     setBackupMessage(null);
     try {
       const { filename, blob } = await api.exportBackup();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      await saveOrShareBlob(filename, blob);
       setBackupMessage({
         kind: 'success',
         text: `Đã xuất file sao lưu thành công: ${filename}`,
@@ -180,6 +227,66 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
     } finally {
       setExporting(false);
+    }
+  };
+
+  const handleDownloadCloudBackup = async () => {
+    setDownloadingCloud(true);
+    setBackupMessage(null);
+    try {
+      const { filename, blob } = await api.downloadCloudBackup();
+      await saveOrShareBlob(filename, blob);
+      setBackupMessage({
+        kind: 'success',
+        text: `Đã tải bản sao từ Cloud: ${filename}`,
+      });
+      toast.success('Đã tải bản sao dữ liệu từ Cloud!');
+    } catch (err) {
+      setBackupMessage({
+        kind: 'error',
+        text:
+          err instanceof Error
+            ? err.message
+            : 'Không thể tải bản sao từ Cloud.',
+      });
+    } finally {
+      setDownloadingCloud(false);
+    }
+  };
+
+  const handleConnectGoogle = async () => {
+    if (!googleClientId.trim()) {
+      toast.warning('Vui lòng nhập Google OAuth Desktop Client ID.');
+      return;
+    }
+    setGoogleConnecting(true);
+    try {
+      const res = await api.connectGoogleDesktop({
+        clientId: googleClientId.trim(),
+        clientSecret: googleClientSecret.trim() || undefined,
+      });
+      setGoogleConnectedEmail(res.email);
+      setSyncProvider('google_drive_appdata');
+      onSettingsUpdated(res.settings, res.todayProgress);
+      toast.success('Đã kết nối Google Drive AppData!', {
+        description: res.email ? `Tài khoản: ${res.email}` : undefined,
+      });
+    } catch {
+      // handled by api toast
+    } finally {
+      setGoogleConnecting(false);
+    }
+  };
+
+  const handleDisconnectGoogle = async () => {
+    try {
+      const res = await api.disconnectGoogle();
+      setGoogleConnectedEmail(null);
+      setSyncProvider(res.settings.syncProvider);
+      onSettingsUpdated(res.settings, res.todayProgress);
+      toast.success('Đã ngắt kết nối tài khoản Google.');
+    } catch {
+      // handled by api toast
     }
   };
 
@@ -619,25 +726,139 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             )}
           </div>
 
-          {/* Local Folder Sync */}
-          <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-3">
+          {/* Chọn nguồn đồng bộ */}
+          <div className="p-4 rounded-2xl bg-slate-50 border border-slate-200 space-y-4">
             <div className="flex items-center gap-2 text-xs font-bold text-slate-800">
               <FolderSync className="w-4 h-4 text-indigo-600" />
-              <span>Đồng bộ qua thư mục cá nhân (VD: Google Drive Desktop)</span>
+              <span>Nguồn đồng bộ đa thiết bị (Windows PC ↔ Galaxy A56)</span>
             </div>
 
-            <label className="block space-y-1">
-              <span className="text-[11px] font-medium text-slate-600">
-                Đường dẫn thư mục Sync (chế độ Private, tuyệt đối không share link công khai)
-              </span>
-              <input
-                type="text"
-                value={syncFolderPath}
-                onChange={(e) => setSyncFolderPath(e.target.value)}
-                className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 text-xs font-mono"
-                placeholder="VD: G:\My Drive\AppHocNgoaiNguSync"
-              />
-            </label>
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+              {(
+                [
+                  {
+                    value: 'google_drive_appdata',
+                    title: 'Google Drive AppData',
+                    desc: 'Đồng bộ chung PC & Android (nén Gzip)',
+                  },
+                  {
+                    value: 'local_folder',
+                    title: 'Thư mục máy (Local)',
+                    desc: 'Google Drive Desktop (chỉ PC)',
+                  },
+                  {
+                    value: 'none',
+                    title: 'Tắt đồng bộ',
+                    desc: 'Chỉ lưu cục bộ & Backup tay',
+                  },
+                ] as Array<{ value: SyncProvider; title: string; desc: string }>
+              ).map((opt) => (
+                <button
+                  key={opt.value}
+                  type="button"
+                  onClick={() => setSyncProvider(opt.value)}
+                  className={`p-3 rounded-2xl border text-left transition cursor-pointer ${
+                    syncProvider === opt.value
+                      ? 'border-indigo-500 bg-indigo-50 text-indigo-950'
+                      : 'border-slate-200 bg-white text-slate-700 hover:bg-slate-100'
+                  }`}
+                >
+                  <div className="text-xs font-bold">{opt.title}</div>
+                  <div className="text-[11px] opacity-80 mt-0.5">{opt.desc}</div>
+                </button>
+              ))}
+            </div>
+
+            {syncProvider === 'google_drive_appdata' && (
+              <div className="p-3.5 rounded-2xl bg-white border border-indigo-200/80 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="text-xs text-slate-700">
+                    Trạng thái Google:{' '}
+                    {googleConnectedEmail ? (
+                      <strong className="text-emerald-700">
+                        Đã kết nối ({googleConnectedEmail})
+                      </strong>
+                    ) : (
+                      <strong className="text-amber-700">Chưa đăng nhập</strong>
+                    )}
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    {googleConnectedEmail && !isNativeAndroid() && (
+                      <button
+                        type="button"
+                        onClick={handleDisconnectGoogle}
+                        className="px-3 py-1.5 rounded-xl border border-rose-300 text-rose-700 hover:bg-rose-50 text-xs font-semibold cursor-pointer"
+                      >
+                        Ngắt kết nối
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={handleDownloadCloudBackup}
+                      disabled={downloadingCloud || !googleConnectedEmail}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold disabled:opacity-50 cursor-pointer"
+                    >
+                      <Download className="w-3.5 h-3.5" />
+                      {downloadingCloud
+                        ? 'Đang tải...'
+                        : 'Tải bản sao Cloud (.json)'}
+                    </button>
+                  </div>
+                </div>
+
+                {!isNativeAndroid() && !googleConnectedEmail && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                    <input
+                      type="text"
+                      value={googleClientId}
+                      onChange={(e) => setGoogleClientId(e.target.value)}
+                      placeholder="Desktop OAuth Client ID (*.apps.googleusercontent.com)"
+                      className="w-full px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono"
+                    />
+                    <div className="flex gap-2">
+                      <input
+                        type="password"
+                        value={googleClientSecret}
+                        onChange={(e) => setGoogleClientSecret(e.target.value)}
+                        placeholder="Client Secret (tùy chọn)"
+                        className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleConnectGoogle}
+                        disabled={googleConnecting}
+                        className="px-3 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-semibold shrink-0 disabled:opacity-50 cursor-pointer"
+                      >
+                        {googleConnecting ? 'Đang mở...' : 'Kết nối Google'}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                <div className="text-[11px] text-slate-500">
+                  Bảo mật: OAuth token trên Windows được lưu tách biệt tại{' '}
+                  <code className="px-1 bg-slate-100 rounded">
+                    %LOCALAPPDATA%\AppHocNgoaiNgu\google-oauth.json
+                  </code>{' '}
+                  (ngoài OneDrive &amp; ngoài Git). Không bao giờ ghi token vào SQLite.
+                </div>
+              </div>
+            )}
+
+            {syncProvider === 'local_folder' && (
+              <label className="block space-y-1">
+                <span className="text-[11px] font-medium text-slate-600">
+                  Đường dẫn thư mục Sync (chế độ Private, tuyệt đối không share link công khai)
+                </span>
+                <input
+                  type="text"
+                  value={syncFolderPath}
+                  onChange={(e) => setSyncFolderPath(e.target.value)}
+                  className="w-full px-3 py-2 rounded-xl border border-slate-300 bg-white focus:outline-none focus:ring-2 focus:ring-indigo-500 text-xs font-mono"
+                  placeholder="VD: G:\My Drive\AppHocNgoaiNguSync"
+                />
+              </label>
+            )}
 
             <div className="flex flex-wrap items-center justify-between gap-3 pt-1">
               <div className="flex flex-wrap items-center gap-4">
@@ -669,7 +890,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
               <button
                 type="button"
                 onClick={onManualSyncNow}
-                disabled={syncingNow || !syncFolderPath.trim()}
+                disabled={
+                  syncingNow ||
+                  syncProvider === 'none' ||
+                  (syncProvider === 'local_folder' && !syncFolderPath.trim()) ||
+                  (syncProvider === 'google_drive_appdata' && !googleConnectedEmail)
+                }
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold transition cursor-pointer"
               >
                 <RefreshCw

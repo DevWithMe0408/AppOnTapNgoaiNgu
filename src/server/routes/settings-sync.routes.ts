@@ -1,6 +1,8 @@
 import { Hono } from 'hono';
 import type { DatabaseSync } from 'node:sqlite';
+import { GoogleDriveAppDataAdapter } from '../../shared/gdrive-appdata';
 import type {
+  AppSettingsDTO,
   SyncMeta,
   SyncPullResponseDTO,
   SyncPushResponseDTO,
@@ -15,6 +17,13 @@ import {
   markSynced,
   updateSettings,
 } from '../repositories/settings.repo';
+import {
+  clearStoredGoogleOAuthToken,
+  connectGoogleDesktopPkce,
+  getGoogleOAuthTokenPath,
+  readStoredGoogleOAuthToken,
+  refreshGoogleAccessToken,
+} from '../services/google-oauth';
 import {
   buildBackupPayload,
   mergeBackupIntoDb,
@@ -57,6 +66,28 @@ export function createSettingsSyncRoutes(
   const router = new Hono();
   const makeAdapter =
     options.adapterFactory ?? ((folderPath: string) => new LocalFolderSyncAdapter(folderPath));
+
+  const resolveActiveAdapter = (
+    settings: AppSettingsDTO
+  ): { adapter: SyncStorageAdapter; provider: AppSettingsDTO['syncProvider'] } | null => {
+    const provider =
+      settings.syncProvider ?? (settings.syncFolderPath ? 'local_folder' : 'none');
+    if (provider === 'google_drive_appdata') {
+      return {
+        provider,
+        adapter: new GoogleDriveAppDataAdapter({
+          getAccessToken: () => refreshGoogleAccessToken(),
+        }),
+      };
+    }
+    if (settings.syncFolderPath) {
+      return {
+        provider: 'local_folder',
+        adapter: makeAdapter(settings.syncFolderPath),
+      };
+    }
+    return null;
+  };
 
   router.get('/settings', (c) => {
     const db = getDb();
@@ -153,13 +184,108 @@ export function createSettingsSyncRoutes(
     }
   });
 
+  router.get('/sync/google/status', (c) => {
+    const token = readStoredGoogleOAuthToken();
+    return c.json({
+      connected: Boolean(token),
+      email: token?.email ?? null,
+      tokenStoredOutsideOneDrive: true,
+      tokenPath: getGoogleOAuthTokenPath(),
+    });
+  });
+
+  router.post('/sync/google/connect', async (c) => {
+    try {
+      const body = (await c.req.json().catch(() => ({}))) as {
+        clientId?: string;
+        clientSecret?: string;
+      };
+      const result = await connectGoogleDesktopPkce({
+        clientId: body.clientId ?? '',
+        clientSecret: body.clientSecret,
+      });
+      const db = getDb();
+      const settings = updateSettings(db, {
+        syncProvider: 'google_drive_appdata',
+        googleAccountEmail: result.email,
+      });
+      return c.json({
+        connected: true,
+        email: result.email,
+        settings,
+        todayProgress: getTodayProgress(db, settings),
+      });
+    } catch (err) {
+      return c.json(
+        {
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Không thể kết nối tài khoản Google.',
+        },
+        400
+      );
+    }
+  });
+
+  router.post('/sync/google/disconnect', (c) => {
+    clearStoredGoogleOAuthToken();
+    const db = getDb();
+    const settings = updateSettings(db, {
+      googleAccountEmail: null,
+      syncProvider: getSettings(db).syncFolderPath ? 'local_folder' : 'none',
+    });
+    return c.json({
+      connected: false,
+      settings,
+      todayProgress: getTodayProgress(db, settings),
+    });
+  });
+
+  router.get('/sync/cloud-export', async (c) => {
+    const db = getDb();
+    const settings = getSettings(db);
+    const resolved = resolveActiveAdapter(settings);
+    if (!resolved) {
+      return c.json({ error: 'Chưa cấu hình nguồn đồng bộ Cloud.' }, 400);
+    }
+    try {
+      const data = await withTimeout(resolved.adapter.readData(), 15000);
+      if (!data) {
+        return c.json({ error: 'Chưa có bản sao dữ liệu nào trên Cloud.' }, 404);
+      }
+      const dateStr = formatLocalDateYYYYMMDD(new Date());
+      const filename = `cloud-backup-apphocngoaingu-${dateStr}.json`;
+      return new Response(JSON.stringify(data, null, 2), {
+        status: 200,
+        headers: {
+          'Content-Type': 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${filename}"`,
+        },
+      });
+    } catch (err) {
+      return c.json(
+        {
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Không thể tải bản sao từ Cloud.',
+        },
+        400
+      );
+    }
+  });
+
   router.get('/sync/status', async (c) => {
     const db = getDb();
     const settings = getSettings(db);
+    const resolved = resolveActiveAdapter(settings);
 
-    if (!settings.syncFolderPath) {
+    if (!resolved) {
       const res: SyncStatusDTO = {
         configured: false,
+        syncProvider: settings.syncProvider,
+        googleAccountEmail: settings.googleAccountEmail,
         syncFolderPath: null,
         reachable: false,
         hasRemoteData: false,
@@ -173,14 +299,15 @@ export function createSettingsSyncRoutes(
     }
 
     try {
-      const adapter = makeAdapter(settings.syncFolderPath);
-      const remoteMeta = await withTimeout(adapter.readMeta(), 4000);
+      const remoteMeta = await withTimeout(resolved.adapter.readMeta(), 6000);
       const hasRemoteUpdate = Boolean(
         remoteMeta && remoteMeta.revision > settings.lastSyncedRevision
       );
 
       const res: SyncStatusDTO = {
         configured: true,
+        syncProvider: resolved.provider,
+        googleAccountEmail: settings.googleAccountEmail,
         syncFolderPath: settings.syncFolderPath,
         reachable: true,
         hasRemoteData: Boolean(remoteMeta),
@@ -194,6 +321,8 @@ export function createSettingsSyncRoutes(
     } catch (err) {
       const res: SyncStatusDTO = {
         configured: true,
+        syncProvider: resolved.provider,
+        googleAccountEmail: settings.googleAccountEmail,
         syncFolderPath: settings.syncFolderPath,
         reachable: false,
         hasRemoteData: false,
@@ -205,7 +334,7 @@ export function createSettingsSyncRoutes(
         error:
           err instanceof Error
             ? err.message
-            : 'Không thể truy cập thư mục Sync.',
+            : 'Không thể truy cập nguồn đồng bộ.',
       };
       return c.json(res);
     }
@@ -214,18 +343,18 @@ export function createSettingsSyncRoutes(
   router.post('/sync/pull', async (c) => {
     const db = getDb();
     const currentSettings = getSettings(db);
-    if (!currentSettings.syncFolderPath) {
+    const resolved = resolveActiveAdapter(currentSettings);
+    if (!resolved) {
       return c.json(
-        { error: 'Chưa cấu hình thư mục Sync (syncFolderPath).' },
+        { error: 'Chưa cấu hình nguồn đồng bộ (Google Drive hoặc Thư mục Sync).' },
         400
       );
     }
 
     try {
-      const adapter = makeAdapter(currentSettings.syncFolderPath);
       const [remoteMeta, remoteData] = await Promise.all([
-        withTimeout(adapter.readMeta(), 5000),
-        withTimeout(adapter.readData(), 10000),
+        withTimeout(resolved.adapter.readMeta(), 6000),
+        withTimeout(resolved.adapter.readData(), 15000),
       ]);
 
       if (!remoteData) {
@@ -278,16 +407,17 @@ export function createSettingsSyncRoutes(
   router.post('/sync/push', async (c) => {
     const db = getDb();
     const currentSettings = getSettings(db);
-    if (!currentSettings.syncFolderPath) {
+    const resolved = resolveActiveAdapter(currentSettings);
+    if (!resolved) {
       return c.json(
-        { error: 'Chưa cấu hình thư mục Sync (syncFolderPath).' },
+        { error: 'Chưa cấu hình nguồn đồng bộ (Google Drive hoặc Thư mục Sync).' },
         400
       );
     }
 
     try {
-      const adapter = makeAdapter(currentSettings.syncFolderPath);
-      const existingRemoteMeta = await withTimeout(adapter.readMeta(), 5000);
+      const adapter = resolved.adapter;
+      const existingRemoteMeta = await withTimeout(adapter.readMeta(), 6000);
 
       let pulledBeforePush = false;
       let mergeResult = null;
@@ -297,7 +427,7 @@ export function createSettingsSyncRoutes(
       if (existingRemoteMeta) {
         baseRevision = Math.max(baseRevision, existingRemoteMeta.revision);
         if (existingRemoteMeta.revision > currentSettings.lastSyncedRevision) {
-          const remoteData = await withTimeout(adapter.readData(), 10000);
+          const remoteData = await withTimeout(adapter.readData(), 15000);
           if (remoteData) {
             mergeResult = mergeBackupIntoDb(db, remoteData, { mode: 'merge' });
             pulledBeforePush = true;

@@ -1,9 +1,14 @@
 import React from 'react';
 import { BookOpen, FileSpreadsheet, HelpCircle, Layers, Play, RefreshCw } from 'lucide-react';
-import type { Language, LanguageStatsDTO } from '../../shared/types';
+import type {
+  Language,
+  LanguageStatsDTO,
+  TodayProgressDTO,
+} from '../../shared/types';
 
 interface LanguageSelectorProps {
   stats: LanguageStatsDTO | null;
+  todayProgress?: TodayProgressDTO | null;
   loading: boolean;
   syncingMaster: boolean;
   lastSyncMessage: string | null;
@@ -15,6 +20,7 @@ interface LanguageSelectorProps {
 
 export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
   stats,
+  todayProgress,
   loading,
   syncingMaster,
   lastSyncMessage,
@@ -97,7 +103,13 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
             totalCount: 0,
             unansweredQuestionCount: 0,
           };
-          const readyToStudy = langStats.dueCount + langStats.newCount;
+          const langProgress = todayProgress?.[item.lang] ?? null;
+          const allowedNewToday = langProgress
+            ? langProgress.remainingNew === null
+              ? langStats.newCount
+              : Math.min(langStats.newCount, langProgress.remainingNew)
+            : langStats.newCount;
+          const readyToStudy = langStats.dueCount + allowedNewToday;
 
           return (
             <div
@@ -139,11 +151,18 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
 
                   <div className="rounded-xl bg-amber-50/80 border border-amber-200/80 p-3 text-center">
                     <div className="text-xl font-bold text-amber-700">
-                      {loading ? '-' : langStats.newCount}
+                      {loading ? '-' : allowedNewToday}
                     </div>
                     <div className="text-[11px] font-medium text-amber-800 mt-0.5">
-                      Câu mới
+                      {langProgress && langProgress.dailyNewLimit > 0
+                        ? `Mới hôm nay`
+                        : 'Câu mới'}
                     </div>
+                    {!loading && langProgress && langProgress.dailyNewLimit > 0 && (
+                      <div className="text-[10px] text-amber-700/80 mt-0.5">
+                        Kho: {langStats.newCount}
+                      </div>
+                    )}
                   </div>
 
                   <button
@@ -174,6 +193,16 @@ export const LanguageSelector: React.FC<LanguageSelectorProps> = ({
                     ? `Vào ôn tập ngay (${readyToStudy} thẻ)`
                     : 'Vào không gian ôn tập'}
                 </button>
+
+                {!loading && langProgress && langProgress.dailyNewLimit > 0 && (
+                  <div className="text-[11px] text-slate-500 text-center">
+                    Hạn mức hôm nay: đã học{' '}
+                    <strong className="text-slate-700">
+                      {langProgress.learnedNewToday}/{langProgress.dailyNewLimit}
+                    </strong>{' '}
+                    câu mới · tổng kho {langStats.newCount} câu mới
+                  </div>
+                )}
 
                 <div className="grid grid-cols-2 gap-2">
                   <button

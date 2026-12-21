@@ -1,4 +1,5 @@
 import type { Language } from '../../shared/types';
+import { isNativeAndroid } from './platform';
 import { toast } from './toast';
 
 let cachedVoices: SpeechSynthesisVoice[] = [];
@@ -48,8 +49,35 @@ function pickBestVoice(lang: Language): SpeechSynthesisVoice | null {
   );
 }
 
+function speakNativeAndroid(text: string, lang: Language, rate: number): void {
+  const bcpLang = lang === 'fr' ? 'fr-FR' : 'en-US';
+  import('@capacitor-community/text-to-speech')
+    .then(async ({ TextToSpeech }) => {
+      await TextToSpeech.stop().catch(() => undefined);
+      await TextToSpeech.speak({
+        text: text.trim(),
+        lang: bcpLang,
+        rate,
+        pitch: 1.0,
+        volume: 1.0,
+        category: 'ambient',
+      });
+    })
+    .catch((err) => {
+      toast.warning('Không thể phát âm bằng Android TTS', {
+        description: err instanceof Error ? err.message : String(err),
+        hint: 'Kiểm tra Settings → Accessibility / Text-to-speech trên Galaxy A56 đã cài giọng đọc EN/FR chưa.',
+      });
+    });
+}
+
 function speakInternal(text: string, lang: Language, rate = 0.95): void {
   if (typeof window === 'undefined' || !text.trim()) {
+    return;
+  }
+
+  if (isNativeAndroid()) {
+    speakNativeAndroid(text, lang, rate);
     return;
   }
 

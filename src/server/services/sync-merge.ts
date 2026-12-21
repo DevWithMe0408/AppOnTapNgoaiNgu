@@ -1,5 +1,8 @@
-import crypto from 'node:crypto';
-import type { DatabaseSync } from 'node:sqlite';
+import {
+  generateUuid,
+  type SqlDatabasePort,
+  withTransaction,
+} from '../../shared/sql-port';
 import type {
   AppSettingsDTO,
   Language,
@@ -17,7 +20,6 @@ import type {
   SyncMergeResultDTO,
 } from '../../shared/types';
 import { calculateNextSrsState, createInitialSrsState } from '../../shared/srs';
-import { withTransaction } from '../db';
 import { syncPairNextReviewAt } from '../repositories/sentence.repo';
 import { getSettings } from '../repositories/settings.repo';
 
@@ -125,7 +127,7 @@ export function validateBackupPayload(raw: unknown): SyncBackupPayload {
 }
 
 export function buildBackupPayload(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   now: Date = new Date()
 ): SyncBackupPayload {
   const settings = getSettings(db);
@@ -174,7 +176,7 @@ export function buildBackupPayload(
   }
 
   const sentences: SyncBackupSentence[] = sentenceRows.map((r) => ({
-    syncUid: r.sync_uid || crypto.randomUUID(),
+    syncUid: r.sync_uid || generateUuid(),
     externalId: r.external_id ?? null,
     lang: r.lang,
     sentenceRole: r.sentence_role,
@@ -215,7 +217,7 @@ export function buildBackupPayload(
   const reviewLogs: SyncBackupReviewLog[] = logRows
     .filter((l) => Boolean(l.sentence_sync_uid))
     .map((l) => ({
-      logUid: l.log_uid || crypto.randomUUID(),
+      logUid: l.log_uid || generateUuid(),
       sentenceSyncUid: l.sentence_sync_uid!,
       reviewedAt: l.reviewed_at,
       grade: Number(l.grade) as ReviewGrade,
@@ -266,7 +268,7 @@ const SYNCABLE_KEY_TO_COLUMN: Record<SyncableSettingKey, string> = {
 };
 
 function mergeSettingsLww(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   remote: SyncBackupPayload,
   nowIso: string
 ): number {
@@ -311,7 +313,7 @@ function mergeSettingsLww(
 }
 
 function replacePhrasesForSentence(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   sentenceId: number,
   lang: Language,
   phrases: SyncBackupPhrase[],
@@ -343,7 +345,7 @@ function replacePhrasesForSentence(
   }
 }
 
-function applySrsToSentence(db: DatabaseSync, sentenceId: number, srs: SrsState): void {
+function applySrsToSentence(db: SqlDatabasePort, sentenceId: number, srs: SrsState): void {
   db.prepare(
     `UPDATE sentences
      SET status = ?,
@@ -369,7 +371,7 @@ function applySrsToSentence(db: DatabaseSync, sentenceId: number, srs: SrsState)
 }
 
 function replaySrsForSentence(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   sentenceId: number,
   createdAtIso: string
 ): SrsState {
@@ -409,7 +411,7 @@ function replaySrsForSentence(
  * Hợp nhất hoặc khôi phục gói Backup/Sync vào SQLite trong **1 Transaction duy nhất**.
  */
 export function mergeBackupIntoDb(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   remoteInput: SyncBackupPayload,
   options: { mode?: 'merge' | 'replace' } = {},
   now: Date = new Date()
@@ -755,6 +757,8 @@ export function isLocalOnlySettingField(field: string): boolean {
   return [
     'deviceId',
     'deviceName',
+    'syncProvider',
+    'googleAccountEmail',
     'syncFolderPath',
     'autoSyncEnabled',
     'autoSyncIntervalMinutes',

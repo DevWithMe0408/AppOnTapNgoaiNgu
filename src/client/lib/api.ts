@@ -16,7 +16,13 @@ import type {
   SyncStatusDTO,
   UpdateSettingsRequestDTO,
 } from '../../shared/types';
+import { isNativeAndroid, isNativeMobilePlatform } from './platform';
 import { toast } from './toast';
+
+async function loadAndroidApi() {
+  const mod = await import('./client-api');
+  return mod.androidClientApi;
+}
 
 export class ApiRequestError extends Error {
   readonly hint?: string;
@@ -103,14 +109,16 @@ async function requestJson<T>(
 }
 
 export const api = {
-  getStats(): Promise<LanguageStatsDTO> {
+  async getStats(): Promise<LanguageStatsDTO> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).getStats();
     return requestJson<LanguageStatsDTO>('/api/stats');
   },
 
-  getStudyQueue(
+  async getStudyQueue(
     lang: Language,
     newLimit?: number
   ): Promise<{ cards: SentenceCardDTO[] }> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).getStudyQueue(lang, newLimit);
     const qs = new URLSearchParams({ lang });
     if (typeof newLimit === 'number' && Number.isFinite(newLimit)) {
       qs.set('newLimit', String(newLimit));
@@ -120,22 +128,24 @@ export const api = {
     );
   },
 
-  submitReview(
+  async submitReview(
     payload: ReviewSubmitRequestDTO
   ): Promise<ReviewSubmitResponseDTO> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).submitReview(payload);
     return requestJson<ReviewSubmitResponseDTO>('/api/study/review', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
 
-  listSentences(params: {
+  async listSentences(params: {
     lang: Language;
     filter?: SentenceFilterMode;
     q?: string;
     limit?: number;
     offset?: number;
   }): Promise<{ items: SentenceCardDTO[]; total: number }> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).listSentences(params);
     const qs = new URLSearchParams({
       lang: params.lang,
       filter: params.filter ?? 'all',
@@ -148,7 +158,7 @@ export const api = {
     );
   },
 
-  createSentence(payload: {
+  async createSentence(payload: {
     lang: Language;
     mode: 'STANDALONE' | 'QUESTION_ONLY' | 'QA_PAIR';
     externalId?: string | null;
@@ -160,13 +170,14 @@ export const api = {
     answerPhrasesText?: string | null;
     note?: string | null;
   }): Promise<{ created: SentenceCardDTO[] }> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).createSentence(payload);
     return requestJson<{ created: SentenceCardDTO[] }>('/api/sentences', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
 
-  updateSentence(
+  async updateSentence(
     id: number,
     payload: {
       viText: string;
@@ -175,13 +186,14 @@ export const api = {
       note?: string | null;
     }
   ): Promise<{ updated: SentenceCardDTO }> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).updateSentence(id, payload);
     return requestJson<{ updated: SentenceCardDTO }>(`/api/sentences/${id}`, {
       method: 'PUT',
       body: JSON.stringify(payload),
     });
   },
 
-  attachAnswer(
+  async attachAnswer(
     questionId: number,
     payload: {
       answerViText: string;
@@ -190,6 +202,9 @@ export const api = {
       note?: string | null;
     }
   ): Promise<{ questionCard: SentenceCardDTO; answerCard: SentenceCardDTO }> {
+    if (isNativeAndroid()) {
+      return (await loadAndroidApi()).attachAnswer(questionId, payload);
+    }
     return requestJson<{
       questionCard: SentenceCardDTO;
       answerCard: SentenceCardDTO;
@@ -199,38 +214,44 @@ export const api = {
     });
   },
 
-  deleteSentence(id: number, deletePair = false): Promise<{ ok: boolean }> {
+  async deleteSentence(id: number, deletePair = false): Promise<{ ok: boolean }> {
+    if (isNativeAndroid()) {
+      return (await loadAndroidApi()).deleteSentence(id, deletePair);
+    }
     return requestJson<{ ok: boolean }>(
       `/api/sentences/${id}?deletePair=${deletePair ? 'true' : 'false'}`,
       { method: 'DELETE' }
     );
   },
 
-  previewImport(payload: {
+  async previewImport(payload: {
     langDefault: Language;
     source: 'raw' | 'master_file';
     rawContent?: string;
   }): Promise<ImportPreviewResponseDTO> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).previewImport(payload);
     return requestJson<ImportPreviewResponseDTO>('/api/import/preview', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
 
-  commitImport(payload: {
+  async commitImport(payload: {
     rows?: ImportRowInputDTO[];
     rawContent?: string;
     langDefault?: Language;
   }): Promise<ImportCommitResultDTO> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).commitImport(payload);
     return requestJson<ImportCommitResultDTO>('/api/import/commit', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
 
-  syncMasterFile(): Promise<
+  async syncMasterFile(): Promise<
     ImportCommitResultDTO & { totalRows: number; filePath: string }
   > {
+    if (isNativeAndroid()) return (await loadAndroidApi()).syncMasterFile();
     return requestJson<
       ImportCommitResultDTO & { totalRows: number; filePath: string }
     >('/api/import/sync-master', {
@@ -238,11 +259,13 @@ export const api = {
     });
   },
 
-  getSettings(options?: { silentErrorToast?: boolean }): Promise<SettingsResponseDTO> {
+  async getSettings(options?: { silentErrorToast?: boolean }): Promise<SettingsResponseDTO> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).getSettings();
     return requestJson<SettingsResponseDTO>('/api/settings', undefined, options);
   },
 
-  updateSettings(patch: UpdateSettingsRequestDTO): Promise<SettingsResponseDTO> {
+  async updateSettings(patch: UpdateSettingsRequestDTO): Promise<SettingsResponseDTO> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).updateSettings(patch);
     return requestJson<SettingsResponseDTO>('/api/settings', {
       method: 'PUT',
       body: JSON.stringify(patch),
@@ -250,6 +273,7 @@ export const api = {
   },
 
   async exportBackup(): Promise<{ filename: string; blob: Blob }> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).exportBackup();
     const res = await fetch('/api/sync/export');
     if (!res.ok) {
       throw new ApiRequestError(`Không thể xuất file backup (HTTP ${res.status})`);
@@ -261,12 +285,30 @@ export const api = {
     return { filename, blob };
   },
 
-  importBackup(
+  async downloadCloudBackup(): Promise<{ filename: string; blob: Blob }> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).downloadCloudBackup();
+    const res = await fetch('/api/sync/cloud-export');
+    if (!res.ok) {
+      const data = await res.json().catch(() => ({}));
+      throw new ApiRequestError(
+        (data && typeof data.error === 'string' && data.error) ||
+          `Không thể tải bản sao từ Cloud (HTTP ${res.status})`
+      );
+    }
+    const disposition = res.headers.get('content-disposition') ?? '';
+    const match = /filename="([^"]+)"/.exec(disposition);
+    const filename = match?.[1] ?? 'cloud-backup-apphocngoaingu.json';
+    const blob = await res.blob();
+    return { filename, blob };
+  },
+
+  async importBackup(
     data: SyncBackupPayload,
     mode: 'merge' | 'replace'
   ): Promise<
     { ok: boolean; mergeResult: SyncMergeResultDTO } & SettingsResponseDTO
   > {
+    if (isNativeAndroid()) return (await loadAndroidApi()).importBackup(data, mode);
     return requestJson<
       { ok: boolean; mergeResult: SyncMergeResultDTO } & SettingsResponseDTO
     >('/api/sync/import', {
@@ -275,11 +317,13 @@ export const api = {
     });
   },
 
-  getSyncStatus(options?: { silentErrorToast?: boolean }): Promise<SyncStatusDTO> {
+  async getSyncStatus(options?: { silentErrorToast?: boolean }): Promise<SyncStatusDTO> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).getSyncStatus();
     return requestJson<SyncStatusDTO>('/api/sync/status', undefined, options);
   },
 
-  pullSync(options?: { silentErrorToast?: boolean }): Promise<SyncPullResponseDTO> {
+  async pullSync(options?: { silentErrorToast?: boolean }): Promise<SyncPullResponseDTO> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).pullSync();
     return requestJson<SyncPullResponseDTO>(
       '/api/sync/pull',
       { method: 'POST' },
@@ -287,20 +331,55 @@ export const api = {
     );
   },
 
-  pushSync(options?: { silentErrorToast?: boolean }): Promise<SyncPushResponseDTO> {
+  async pushSync(options?: { silentErrorToast?: boolean }): Promise<SyncPushResponseDTO> {
+    if (isNativeAndroid()) return (await loadAndroidApi()).pushSync();
     return requestJson<SyncPushResponseDTO>(
       '/api/sync/push',
       { method: 'POST' },
       options
     );
   },
+
+  getGoogleAuthStatus(): Promise<{
+    connected: boolean;
+    email: string | null;
+    tokenStoredOutsideOneDrive?: boolean;
+    tokenPath?: string;
+  }> {
+    if (isNativeAndroid()) {
+      return loadAndroidApi().then((m) =>
+        m.getSettings().then((res) => ({
+          connected: Boolean(res.settings.googleAccountEmail),
+          email: res.settings.googleAccountEmail,
+        }))
+      );
+    }
+    return requestJson('/api/sync/google/status');
+  },
+
+  connectGoogleDesktop(payload: {
+    clientId: string;
+    clientSecret?: string;
+  }): Promise<{ connected: boolean; email: string | null } & SettingsResponseDTO> {
+    return requestJson('/api/sync/google/connect', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  disconnectGoogle(): Promise<{ connected: boolean } & SettingsResponseDTO> {
+    return requestJson('/api/sync/google/disconnect', { method: 'POST' });
+  },
 };
 
 /**
  * Duy trì tín hiệu Heartbeat với Backend khi mở qua Microsoft Edge Desktop App Mode.
- * Khi người dùng tắt cửa sổ ứng dụng, gửi `sendBeacon('closing')` để Node đóng `learning.db` ngay lập tức cho OneDrive.
+ * Không chạy khi ở môi trường Native Mobile (Android APK).
  */
 export function startDesktopHeartbeat(): () => void {
+  if (isNativeMobilePlatform()) {
+    return () => {};
+  }
   const clientId = `win_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
 
   const sendPing = () => {

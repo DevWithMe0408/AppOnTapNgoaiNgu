@@ -1,9 +1,10 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { SqlDatabasePort } from '../../shared/sql-port';
 import type {
   AppSettingsDTO,
   Language,
   RequeueMode,
   SyncableSettingKey,
+  SyncProvider,
   TodayLangProgressDTO,
   TodayProgressDTO,
   UpdateSettingsRequestDTO,
@@ -40,6 +41,8 @@ interface AppSettingsRow {
   requeue_mode: RequeueMode;
   day_reset_hour: number;
   tts_rate: number;
+  sync_provider?: SyncProvider;
+  google_account_email?: string | null;
   sync_folder_path: string | null;
   auto_sync_enabled: number;
   auto_sync_interval_minutes: number;
@@ -81,6 +84,8 @@ function mapRowToDto(row: AppSettingsRow): AppSettingsDTO {
     requeueMode: row.requeue_mode,
     dayResetHour: Number(row.day_reset_hour),
     ttsRate: Number(row.tts_rate),
+    syncProvider: row.sync_provider ?? (row.sync_folder_path ? 'local_folder' : 'none'),
+    googleAccountEmail: row.google_account_email ?? null,
     syncFolderPath: row.sync_folder_path ?? null,
     autoSyncEnabled: Number(row.auto_sync_enabled) === 1,
     autoSyncIntervalMinutes: Number(row.auto_sync_interval_minutes),
@@ -92,7 +97,7 @@ function mapRowToDto(row: AppSettingsRow): AppSettingsDTO {
   };
 }
 
-export function getSettings(db: DatabaseSync): AppSettingsDTO {
+export function getSettings(db: SqlDatabasePort): AppSettingsDTO {
   const row = db
     .prepare('SELECT * FROM app_settings WHERE id = 1')
     .get() as unknown as AppSettingsRow | undefined;
@@ -102,12 +107,12 @@ export function getSettings(db: DatabaseSync): AppSettingsDTO {
   return mapRowToDto(row);
 }
 
-export function markPendingChanges(db: DatabaseSync): void {
+export function markPendingChanges(db: SqlDatabasePort): void {
   db.prepare('UPDATE app_settings SET has_pending_changes = 1 WHERE id = 1').run();
 }
 
 export function markSynced(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   revision: number,
   syncedAtIso: string,
   clearPending: boolean = true
@@ -131,7 +136,7 @@ export function markSynced(
 }
 
 export function countLearnedNewToday(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   lang: Language,
   studyDayStartIso: string
 ): number {
@@ -151,7 +156,7 @@ export function countLearnedNewToday(
 }
 
 export function countReviewedToday(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   lang: Language,
   studyDayStartIso: string
 ): number {
@@ -167,7 +172,7 @@ export function countReviewedToday(
 }
 
 export function getTodayProgress(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   settings?: AppSettingsDTO,
   now: Date = new Date()
 ): TodayProgressDTO {
@@ -205,7 +210,7 @@ function assertNonNegativeInt(value: unknown, fieldLabel: string): number {
 }
 
 export function updateSettings(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   patch: UpdateSettingsRequestDTO,
   now: Date = new Date()
 ): AppSettingsDTO {
@@ -333,6 +338,33 @@ export function updateSettings(
     setSyncable('ttsRate', Number(patch.ttsRate.toFixed(2)));
   }
 
+  if (patch.syncProvider !== undefined) {
+    if (
+      patch.syncProvider !== 'none' &&
+      patch.syncProvider !== 'local_folder' &&
+      patch.syncProvider !== 'google_drive_appdata'
+    ) {
+      throw new Error(
+        "syncProvider chỉ chấp nhận 'none', 'local_folder' hoặc 'google_drive_appdata'."
+      );
+    }
+    if (patch.syncProvider !== current.syncProvider) {
+      next.syncProvider = patch.syncProvider;
+      anyChanged = true;
+    }
+  }
+
+  if (patch.googleAccountEmail !== undefined) {
+    const cleaned =
+      patch.googleAccountEmail === null || patch.googleAccountEmail.trim() === ''
+        ? null
+        : patch.googleAccountEmail.trim().slice(0, 120);
+    if (cleaned !== current.googleAccountEmail) {
+      next.googleAccountEmail = cleaned;
+      anyChanged = true;
+    }
+  }
+
   if (patch.syncFolderPath !== undefined) {
     const cleaned =
       patch.syncFolderPath === null || patch.syncFolderPath.trim() === ''
@@ -393,6 +425,8 @@ export function updateSettings(
          requeue_mode = ?,
          day_reset_hour = ?,
          tts_rate = ?,
+         sync_provider = ?,
+         google_account_email = ?,
          sync_folder_path = ?,
          auto_sync_enabled = ?,
          auto_sync_interval_minutes = ?,
@@ -413,6 +447,8 @@ export function updateSettings(
     next.requeueMode,
     next.dayResetHour,
     next.ttsRate,
+    next.syncProvider,
+    next.googleAccountEmail,
     next.syncFolderPath,
     next.autoSyncEnabled ? 1 : 0,
     next.autoSyncIntervalMinutes,

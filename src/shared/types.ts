@@ -180,6 +180,8 @@ export type SentenceFilterMode = 'all' | 'due' | 'unanswered_questions' | 'paire
 
 export type RequeueMode = 'end_of_session' | 'before_new_cards';
 
+export type SyncProvider = 'none' | 'local_folder' | 'google_drive_appdata';
+
 export type SyncableSettingKey =
   | 'displayName'
   | 'defaultLang'
@@ -211,6 +213,8 @@ export interface AppSettingsDTO {
   dayResetHour: number;
   ttsRate: number;
 
+  syncProvider: SyncProvider;
+  googleAccountEmail: string | null;
   syncFolderPath: string | null;
   autoSyncEnabled: boolean;
   autoSyncIntervalMinutes: number;
@@ -235,6 +239,8 @@ export interface UpdateSettingsRequestDTO {
   requeueMode?: RequeueMode;
   dayResetHour?: number;
   ttsRate?: number;
+  syncProvider?: SyncProvider;
+  googleAccountEmail?: string | null;
   syncFolderPath?: string | null;
   autoSyncEnabled?: boolean;
   autoSyncIntervalMinutes?: number;
@@ -369,6 +375,8 @@ export interface SyncMergeResultDTO {
 
 export interface SyncStatusDTO {
   configured: boolean;
+  syncProvider?: SyncProvider;
+  googleAccountEmail?: string | null;
   syncFolderPath: string | null;
   reachable: boolean;
   hasRemoteData: boolean;

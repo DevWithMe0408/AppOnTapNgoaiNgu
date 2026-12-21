@@ -1,4 +1,4 @@
-import type { DatabaseSync } from 'node:sqlite';
+import type { SqlDatabasePort } from '../../shared/sql-port';
 import type { Language } from '../../shared/types';
 
 export interface UpsertVocabInput {
@@ -17,7 +17,7 @@ export function normalizeVocabTargetKey(baseTarget: string): string {
  * trả về `{ id, insertedOrUpdated }`.
  */
 export function upsertVocabItem(
-  db: DatabaseSync,
+  db: SqlDatabasePort,
   input: UpsertVocabInput,
   nowIso: string = new Date().toISOString()
 ): { id: number } {

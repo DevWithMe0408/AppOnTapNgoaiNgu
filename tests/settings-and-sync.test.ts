@@ -4,6 +4,11 @@ import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { afterEach, describe, expect, it } from 'vitest';
 import { getStudyDayStartIso } from '../src/shared/srs';
+import {
+  countRemainingByStage,
+  insertRequeuedCards,
+  resolveCardStudyStage,
+} from '../src/shared/study-stage';
 import type { SyncBackupPayload } from '../src/shared/types';
 import { openDatabase } from '../src/server/db';
 import { createApp } from '../src/server/index';
@@ -476,5 +481,103 @@ describe('Personalization Settings & Local-First Sync', () => {
 
     db1.close();
     db2.close();
+  });
+
+  it('respects requireDueBeforeNew setting in getStudyQueue', () => {
+    const db = openDatabase(':memory:');
+    const past = new Date('2026-12-10T08:00:00.000Z');
+    const now = new Date('2026-12-19T10:00:00.000Z');
+
+    const [dueCard] = createSentences(
+      db,
+      {
+        lang: 'en',
+        mode: 'STANDALONE',
+        viText: 'Câu ôn đến hạn.',
+        targetText: 'Due review card.',
+      },
+      past
+    );
+    recordReview(
+      db,
+      {
+        sentenceId: dueCard.id,
+        grade: 3,
+        hintsUsedCount: 0,
+        wrongWords: [],
+        durationMs: 800,
+      },
+      past
+    );
+    // Force due in the past
+    db.prepare('UPDATE sentences SET next_review_at = ? WHERE id = ?').run(
+      '2026-12-15T08:00:00.000Z',
+      dueCard.id
+    );
+
+    const [newCard] = createSentences(
+      db,
+      {
+        lang: 'en',
+        mode: 'STANDALONE',
+        viText: 'Câu mới hoàn toàn.',
+        targetText: 'Brand new card.',
+      },
+      now
+    );
+
+    // Default: requireDueBeforeNew = true -> due first
+    updateSettings(db, { requireDueBeforeNew: true }, now);
+    const dueFirst = getStudyQueue(db, 'en', undefined, now);
+    expect(dueFirst.map((c) => c.id)).toEqual([dueCard.id, newCard.id]);
+
+    // requireDueBeforeNew = false -> new first
+    updateSettings(db, { requireDueBeforeNew: false }, now);
+    const newFirst = getStudyQueue(db, 'en', undefined, now);
+    expect(newFirst.map((c) => c.id)).toEqual([newCard.id, dueCard.id]);
+
+    db.close();
+  });
+
+  it('classifies 4 card study stages, counts remaining queue groups, and inserts requeued cards correctly', () => {
+    const cards = [
+      { id: 1, status: 'review' as const, intervalDays: 6 },
+      { id: 2, status: 'learning' as const, intervalDays: 1 },
+      { id: 3, status: 'new' as const, intervalDays: 0 },
+      { id: 4, status: 'new' as const, intervalDays: 0 },
+    ];
+    const requeued = new Set<number>([2]);
+
+    expect(resolveCardStudyStage(cards[0], new Set()).kind).toBe('REVIEW');
+    expect(resolveCardStudyStage(cards[0], new Set()).label).toContain('6 ngày');
+    expect(resolveCardStudyStage(cards[1], new Set()).kind).toBe('LEARNING');
+    expect(resolveCardStudyStage(cards[1], requeued).kind).toBe('REQUEUED');
+    expect(resolveCardStudyStage(cards[2], new Set()).kind).toBe('NEW');
+
+    expect(countRemainingByStage(cards, 0, requeued)).toEqual({
+      reviewCount: 1,
+      newCount: 2,
+      requeuedCount: 1,
+    });
+
+    // before_new_cards: failed OLD card inserts before first new card
+    const afterOldFail = insertRequeuedCards(
+      cards,
+      0,
+      [{ id: 1, status: 'learning' as const, intervalDays: 0 }],
+      'before_new_cards',
+      false
+    );
+    expect(afterOldFail.map((c) => c.id)).toEqual([1, 2, 1, 3, 4]);
+
+    // before_new_cards: failed NEW card always pushes to end of session
+    const afterNewFail = insertRequeuedCards(
+      cards,
+      2,
+      [{ id: 3, status: 'learning' as const, intervalDays: 0 }],
+      'before_new_cards',
+      true
+    );
+    expect(afterNewFail.map((c) => c.id)).toEqual([1, 2, 3, 4, 3]);
   });
 });

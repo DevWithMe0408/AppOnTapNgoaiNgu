@@ -17,6 +17,7 @@ import type {
   TodayProgressDTO,
 } from '../shared/types';
 import { api, startDesktopHeartbeat } from './lib/api';
+import { isNativeAndroid } from './lib/platform';
 import { toast } from './lib/toast';
 import { setTtsRate } from './lib/tts';
 import { ImportView } from './components/ImportView';
@@ -113,7 +114,12 @@ export const App: React.FC = () => {
 
   // Đồng bộ ngầm (Background Sync) không chặn người dùng vào học ngay
   useEffect(() => {
-    if (!settings?.autoSyncEnabled || !settings.syncFolderPath) {
+    const isSyncConfigured =
+      settings?.autoSyncEnabled &&
+      ((settings.syncProvider === 'google_drive_appdata' &&
+        Boolean(settings.googleAccountEmail)) ||
+        Boolean(settings.syncFolderPath));
+    if (!isSyncConfigured) {
       return;
     }
 
@@ -130,8 +136,7 @@ export const App: React.FC = () => {
         if (status.hasRemoteUpdate) {
           setSyncBadge('syncing');
           const pulled = await api.pullSync({ silentErrorToast: true });
-          if (cancelled) return;
-          if (pulled.pulled) {
+          if (!cancelled && pulled.pulled) {
             setSettings(pulled.settings);
             setTodayProgress(pulled.todayProgress);
             setTtsRate(pulled.settings.ttsRate);
@@ -151,8 +156,7 @@ export const App: React.FC = () => {
     const intervalMs = Math.max(5, settings.autoSyncIntervalMinutes) * 60_000;
     const timer = window.setInterval(async () => {
       const current = settingsRef.current;
-      if (!current?.autoSyncEnabled || !current.syncFolderPath) return;
-      if (!current.hasPendingChanges) return;
+      if (!current?.autoSyncEnabled || !current.hasPendingChanges) return;
       try {
         setSyncBadge('syncing');
         const pushed = await api.pushSync({ silentErrorToast: true });
@@ -167,11 +171,11 @@ export const App: React.FC = () => {
 
     const pushOnLeave = () => {
       const current = settingsRef.current;
-      if (
-        !current?.autoSyncEnabled ||
-        !current.syncFolderPath ||
-        !current.hasPendingChanges
-      ) {
+      if (!current?.autoSyncEnabled || !current.hasPendingChanges) {
+        return;
+      }
+      if (isNativeAndroid()) {
+        api.pushSync({ silentErrorToast: true }).catch(() => undefined);
         return;
       }
       try {
@@ -195,14 +199,35 @@ export const App: React.FC = () => {
     document.addEventListener('visibilitychange', handleVisibility);
     window.addEventListener('beforeunload', pushOnLeave);
 
+    let removeAppStateListener: (() => void) | null = null;
+    if (isNativeAndroid()) {
+      import('@capacitor/app')
+        .then(async ({ App: CapApp }) => {
+          const handle = await CapApp.addListener('appStateChange', ({ isActive }) => {
+            if (isActive) {
+              checkAndPullInBackground();
+            } else {
+              pushOnLeave();
+            }
+          });
+          removeAppStateListener = () => {
+            handle.remove().catch(() => undefined);
+          };
+        })
+        .catch(() => undefined);
+    }
+
     return () => {
       cancelled = true;
       window.clearInterval(timer);
       document.removeEventListener('visibilitychange', handleVisibility);
       window.removeEventListener('beforeunload', pushOnLeave);
+      removeAppStateListener?.();
     };
   }, [
     settings?.autoSyncEnabled,
+    settings?.syncProvider,
+    settings?.googleAccountEmail,
     settings?.syncFolderPath,
     settings?.autoSyncIntervalMinutes,
   ]);
@@ -427,6 +452,7 @@ export const App: React.FC = () => {
         {activeTab === 'home' && (
           <LanguageSelector
             stats={stats}
+            todayProgress={todayProgress}
             loading={loadingStats}
             syncingMaster={syncingMaster}
             lastSyncMessage={lastSyncMessage}

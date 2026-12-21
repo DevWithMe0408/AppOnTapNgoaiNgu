@@ -18,6 +18,11 @@ import {
   didUseHintOnFocusPhrase,
   suggestGradeFromAttempt,
 } from '../../shared/srs';
+import {
+  countRemainingByStage,
+  insertRequeuedCards,
+  resolveCardStudyStage,
+} from '../../shared/study-stage';
 import { api } from '../lib/api';
 import { GreenCompletionBox } from './GreenCompletionBox';
 import { MaskedWordGrid } from './MaskedWordGrid';
@@ -56,8 +61,12 @@ export const StudySession: React.FC<StudySessionProps> = ({
   const [submitting, setSubmitting] = useState(false);
   const [requeueNotice, setRequeueNotice] = useState<string | null>(null);
   const [modalMode, setModalMode] = useState<QuickModalMode | null>(null);
+  const [requeuedCardIds, setRequeuedCardIds] = useState<Set<number>>(
+    () => new Set()
+  );
 
   const cardStartTimeRef = useRef<number>(Date.now());
+  const initialNewCardIdsRef = useRef<Set<number>>(new Set());
   // Lưu kết quả tạm của Câu hỏi (1/2) trong cặp Q&A để đánh giá ràng buộc cặp ở thẻ Trả lời (2/2)
   const pairFirstAttemptRef = useRef<
     Map<string, { questionCard: SentenceCardDTO; grade: ReviewGrade }>
@@ -68,6 +77,10 @@ export const StudySession: React.FC<StudySessionProps> = ({
     setError(null);
     try {
       const res = await api.getStudyQueue(lang);
+      initialNewCardIdsRef.current = new Set(
+        res.cards.filter((c) => c.status === 'new').map((c) => c.id)
+      );
+      setRequeuedCardIds(new Set());
       setQueue(res.cards);
       setCurrentIndex(0);
       setTypedText('');
@@ -213,24 +226,30 @@ export const StudySession: React.FC<StudySessionProps> = ({
         );
       }
 
+      const wasOriginallyNew =
+        appendedCards.length > 0 &&
+        appendedCards.some((c) => initialNewCardIdsRef.current.has(c.id));
+
+      if (appendedCards.length > 0) {
+        setRequeuedCardIds((prev) => {
+          const next = new Set(prev);
+          for (const c of appendedCards) {
+            next.add(c.id);
+          }
+          return next;
+        });
+      }
+
       setQueue((prev) => {
         const next = [...prev];
         next[currentIndex] = updatedCard;
-        if (appendedCards.length > 0) {
-          if (requeueMode === 'before_new_cards') {
-            const firstNewIdx = next.findIndex(
-              (card, idx) => idx > currentIndex && card.status === 'new'
-            );
-            if (firstNewIdx !== -1) {
-              next.splice(firstNewIdx, 0, ...appendedCards);
-            } else {
-              next.push(...appendedCards);
-            }
-          } else {
-            next.push(...appendedCards);
-          }
-        }
-        return next;
+        return insertRequeuedCards(
+          next,
+          currentIndex,
+          appendedCards,
+          requeueMode,
+          wasOriginallyNew
+        );
       });
 
       setCurrentIndex((prev) => prev + 1);
@@ -324,9 +343,15 @@ export const StudySession: React.FC<StudySessionProps> = ({
   }
 
   const progressPct = Math.round(((currentIndex) / queue.length) * 100);
+  const currentStudyStage = resolveCardStudyStage(currentCard, requeuedCardIds);
+  const remainingCounts = countRemainingByStage(
+    queue,
+    currentIndex,
+    requeuedCardIds
+  );
 
   return (
-    <div className="max-w-4xl mx-auto px-4 py-6 space-y-4">
+    <div className="max-w-4xl mx-auto px-3 py-3 sm:px-4 sm:py-6 space-y-3 sm:space-y-4">
       {/* Thanh trạng thái phiên học */}
       <div className="flex flex-wrap items-center justify-between gap-3">
         <button
@@ -338,11 +363,24 @@ export const StudySession: React.FC<StudySessionProps> = ({
           Đổi ngôn ngữ / Trang chủ
         </button>
 
-        <div className="flex items-center gap-3">
+        <div className="flex flex-wrap items-center gap-2.5 sm:gap-3">
+          <div className="inline-flex items-center gap-1.5 text-[11px] font-semibold">
+            <span className="px-2 py-0.5 rounded-full bg-violet-50 text-violet-800 border border-violet-200">
+              🔄 Ôn cũ: {remainingCounts.reviewCount}
+            </span>
+            <span className="px-2 py-0.5 rounded-full bg-sky-50 text-sky-800 border border-sky-200">
+              🌱 Mới: {remainingCounts.newCount}
+            </span>
+            {remainingCounts.requeuedCount > 0 && (
+              <span className="px-2 py-0.5 rounded-full bg-rose-50 text-rose-800 border border-rose-200">
+                🔁 Làm lại: {remainingCounts.requeuedCount}
+              </span>
+            )}
+          </div>
           <span className="text-xs font-semibold text-slate-600">
             Thẻ <strong>{currentIndex + 1}</strong> / {queue.length}
           </span>
-          <div className="w-36 sm:w-48 h-2 bg-slate-200 rounded-full overflow-hidden">
+          <div className="w-28 sm:w-44 h-2 bg-slate-200 rounded-full overflow-hidden">
             <div
               className="h-full bg-indigo-600 transition-all duration-300"
               style={{ width: `${progressPct}%` }}
@@ -365,9 +403,10 @@ export const StudySession: React.FC<StudySessionProps> = ({
       )}
 
       {/* Thẻ học trung tâm */}
-      <div className="bg-white rounded-3xl border border-slate-200/90 shadow-xs p-5 sm:p-7 space-y-6">
+      <div className="bg-white rounded-2xl sm:rounded-3xl border border-slate-200/90 shadow-xs p-4 sm:p-7 space-y-4 sm:space-y-6">
         <VietnamesePrompt
           card={currentCard}
+          studyStage={currentStudyStage}
           previousQuestionCard={previousQuestionCard}
           highlightedColorSlot={highlightedColorSlot}
           onHoverPhraseSlot={setHoveredPhraseSlot}

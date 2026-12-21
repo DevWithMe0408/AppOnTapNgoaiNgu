@@ -1,14 +1,23 @@
 import React from 'react';
 import { HelpCircle, MessageCircle, MessageSquareQuote } from 'lucide-react';
 import type { PhraseHighlight, SentenceCardDTO } from '../../shared/types';
+import type { CardStudyStage, CardStudyStageTone } from '../../shared/study-stage';
 import { getPhraseColorTheme } from '../lib/phrase-colors';
 
 interface VietnamesePromptProps {
   card: SentenceCardDTO;
+  studyStage?: CardStudyStage;
   previousQuestionCard?: SentenceCardDTO | null;
   highlightedColorSlot: number | null;
   onHoverPhraseSlot?: (slot: number | null) => void;
 }
+
+const STAGE_BADGE_CLASSES: Record<CardStudyStageTone, string> = {
+  rose: 'bg-rose-100 text-rose-900 border-rose-300',
+  sky: 'bg-sky-100 text-sky-900 border-sky-300',
+  amber: 'bg-amber-100 text-amber-900 border-amber-300',
+  violet: 'bg-violet-100 text-violet-900 border-violet-300',
+};
 
 interface ViTextSlice {
   text: string;
@@ -66,6 +75,7 @@ function buildVietnameseSlices(
 
 export const VietnamesePrompt: React.FC<VietnamesePromptProps> = ({
   card,
+  studyStage,
   previousQuestionCard,
   highlightedColorSlot,
   onHoverPhraseSlot,
@@ -132,7 +142,14 @@ export const VietnamesePrompt: React.FC<VietnamesePromptProps> = ({
             </span>
           )}
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {studyStage && (
+            <span
+              className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-semibold border ${STAGE_BADGE_CLASSES[studyStage.tone]}`}
+            >
+              {studyStage.label}
+            </span>
+          )}
           <span className="text-xs font-medium text-slate-500">
             Level {card.memoryLevel}/7
           </span>
@@ -140,7 +157,7 @@ export const VietnamesePrompt: React.FC<VietnamesePromptProps> = ({
         </div>
       </div>
 
-      <div className="text-xl sm:text-2xl font-medium text-slate-900 leading-relaxed bg-slate-50/80 border border-slate-200/90 rounded-2xl px-5 py-4">
+      <div className="text-lg sm:text-2xl font-medium text-slate-900 leading-relaxed bg-slate-50/80 border border-slate-200/90 rounded-2xl px-3.5 py-3 sm:px-5 sm:py-4">
         {slices.map((slice, idx) => {
           if (!slice.phrase) {
             return <React.Fragment key={idx}>{slice.text}</React.Fragment>;
@@ -152,12 +169,17 @@ export const VietnamesePrompt: React.FC<VietnamesePromptProps> = ({
           return (
             <span
               key={idx}
+              role="button"
+              tabIndex={-1}
               onMouseEnter={() => onHoverPhraseSlot?.(slice.phrase!.colorSlot)}
               onMouseLeave={() => onHoverPhraseSlot?.(null)}
-              className={
-                isActive ? theme.viHighlightActive : theme.viHighlight
+              onClick={() =>
+                onHoverPhraseSlot?.(isActive ? null : slice.phrase!.colorSlot)
               }
-              title={`Cụm trọng tâm #${slice.phrase.colorSlot} (Đồng bộ màu với khung cụm lớp 2 bên dưới)`}
+              className={`cursor-pointer touch-manipulation ${
+                isActive ? theme.viHighlightActive : theme.viHighlight
+              }`}
+              title={`Cụm trọng tâm #${slice.phrase.colorSlot} (Chạm hoặc di chuột để làm sáng khung cụm lớp 2)`}
             >
               {slice.text}
             </span>
