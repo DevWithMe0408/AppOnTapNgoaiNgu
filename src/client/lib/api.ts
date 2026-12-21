@@ -357,17 +357,23 @@ export const api = {
     return requestJson('/api/sync/google/status');
   },
 
-  connectGoogleDesktop(payload: {
+  async connectGoogleDesktop(payload: {
     clientId: string;
     clientSecret?: string;
   }): Promise<{ connected: boolean; email: string | null } & SettingsResponseDTO> {
+    if (isNativeAndroid()) {
+      return (await loadAndroidApi()).connectGoogleAndroid(payload);
+    }
     return requestJson('/api/sync/google/connect', {
       method: 'POST',
       body: JSON.stringify(payload),
     });
   },
 
-  disconnectGoogle(): Promise<{ connected: boolean } & SettingsResponseDTO> {
+  async disconnectGoogle(): Promise<{ connected: boolean } & SettingsResponseDTO> {
+    if (isNativeAndroid()) {
+      return (await loadAndroidApi()).disconnectGoogleAndroid();
+    }
     return requestJson('/api/sync/google/disconnect', { method: 'POST' });
   },
 };

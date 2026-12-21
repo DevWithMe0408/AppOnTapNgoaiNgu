@@ -267,19 +267,19 @@ export const App: React.FC = () => {
     <div className="min-h-screen flex flex-col bg-slate-50">
       {/* Thanh điều hướng cố định trên cùng */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
-        <div className="max-w-5xl mx-auto px-4 h-14 flex items-center justify-between gap-3">
-          <div className="flex items-center gap-2">
+        <div className="max-w-5xl mx-auto px-2.5 sm:px-4 h-14 flex items-center justify-between gap-1.5 sm:gap-3">
+          <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setActiveTab('home')}
-              className="inline-flex items-center gap-2 font-bold text-slate-900 hover:text-indigo-600 transition cursor-pointer"
+              className="inline-flex items-center gap-2 font-bold text-slate-900 hover:text-indigo-600 transition cursor-pointer shrink-0"
             >
               <BookOpenCheck className="w-5 h-5 text-indigo-600" />
               <span className="hidden sm:inline">AppHocNgoaiNgu</span>
             </button>
 
             {/* Nút chuyển nhanh ngôn ngữ EN / FR */}
-            <div className="ml-2 inline-flex rounded-xl bg-slate-100 p-0.5 border border-slate-200">
+            <div className="ml-1 sm:ml-2 inline-flex rounded-xl bg-slate-100 p-0.5 border border-slate-200 shrink-0">
               {(['en', 'fr'] as Language[]).map((l) => {
                 const isSelected = activeLang === l;
                 const due =
@@ -289,13 +289,16 @@ export const App: React.FC = () => {
                     key={l}
                     type="button"
                     onClick={() => setActiveLang(l)}
-                    className={`px-2.5 py-1 rounded-lg text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+                    className={`px-2 sm:px-2.5 py-1 rounded-lg text-[11px] sm:text-xs font-semibold flex items-center gap-1 sm:gap-1.5 whitespace-nowrap transition cursor-pointer ${
                       isSelected
                         ? 'bg-white text-slate-900 shadow-2xs'
                         : 'text-slate-600 hover:text-slate-900'
                     }`}
                   >
-                    <span>{l === 'en' ? '🇬🇧 EN' : '🇫🇷 FR'}</span>
+                    <span>
+                      <span className="hidden sm:inline">{l === 'en' ? '🇬🇧 ' : '🇫🇷 '}</span>
+                      {l === 'en' ? 'EN' : 'FR'}
+                    </span>
                     {due > 0 && (
                       <span
                         className={`px-1.5 py-0.2 rounded-full text-[10px] ${
@@ -313,30 +316,31 @@ export const App: React.FC = () => {
             </div>
           </div>
 
-          <nav className="flex items-center gap-1">
+          <nav className="flex items-center gap-0.5 sm:gap-1 shrink-0">
             <button
               type="button"
               onClick={() => setActiveTab('home')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
+              className={`px-2 sm:px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
                 activeTab === 'home'
                   ? 'bg-indigo-50 text-indigo-700'
                   : 'text-slate-600 hover:bg-slate-100'
               }`}
+              aria-label="Trang chủ"
             >
-              <Home className="w-3.5 h-3.5" />
+              <Home className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               <span className="hidden sm:inline">Trang chủ</span>
             </button>
 
             <button
               type="button"
               onClick={() => setActiveTab('study')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
                 activeTab === 'study'
                   ? 'bg-indigo-50 text-indigo-700'
                   : 'text-slate-600 hover:bg-slate-100'
               }`}
             >
-              <BookOpenCheck className="w-3.5 h-3.5" />
+              <BookOpenCheck className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               <span>Ôn tập</span>
             </button>
 
@@ -346,26 +350,28 @@ export const App: React.FC = () => {
                 setManagerInitialFilter('all');
                 setActiveTab('manager');
               }}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
+              className={`px-2.5 sm:px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
                 activeTab === 'manager'
                   ? 'bg-indigo-50 text-indigo-700'
                   : 'text-slate-600 hover:bg-slate-100'
               }`}
+              aria-label="Kho câu"
             >
-              <Layers className="w-3.5 h-3.5" />
-              <span>Kho câu</span>
+              <Layers className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
+              <span className="hidden sm:inline">Kho câu</span>
             </button>
 
             <button
               type="button"
               onClick={() => setActiveTab('import')}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
+              className={`px-2 sm:px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
                 activeTab === 'import'
                   ? 'bg-indigo-50 text-indigo-700'
                   : 'text-slate-600 hover:bg-slate-100'
               }`}
+              aria-label="Import"
             >
-              <FileSpreadsheet className="w-3.5 h-3.5" />
+              <FileSpreadsheet className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               <span className="hidden md:inline">Import</span>
             </button>
 
@@ -375,14 +381,15 @@ export const App: React.FC = () => {
                 refreshSettings(false);
                 setActiveTab('settings');
               }}
-              className={`px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 transition cursor-pointer ${
+              className={`px-2 sm:px-3 py-1.5 rounded-xl text-xs font-semibold inline-flex items-center gap-1.5 whitespace-nowrap transition cursor-pointer ${
                 activeTab === 'settings'
                   ? 'bg-indigo-50 text-indigo-700'
                   : 'text-slate-600 hover:bg-slate-100'
               }`}
               title="Cài đặt & Đồng bộ"
+              aria-label="Cài đặt"
             >
-              <Settings className="w-3.5 h-3.5" />
+              <Settings className="w-4 h-4 sm:w-3.5 sm:h-3.5" />
               <span className="hidden md:inline">Cài đặt</span>
             </button>
 
