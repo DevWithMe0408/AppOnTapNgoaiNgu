@@ -69,6 +69,7 @@ interface AndroidOAuthBridgeGlobal {
       expectedState: string,
       callbackName: string
     ): number;
+    isExchangingToken?(): boolean;
     getStoredTokenJson(): string;
     clearStoredToken(): void;
     consumePendingAuthResult(): string;
@@ -573,6 +574,10 @@ export const androidClientApi = {
           const pending = bridge.consumePendingAuthResult();
           if (pending) {
             finishFromJson(pending);
+            return;
+          }
+          // Nếu Java đang chạy nhịp 2 đổi token ở foreground -> cứ chờ callback trả về
+          if (bridge.isExchangingToken?.()) {
             return;
           }
           // Fallback: nếu SharedPreferences đã có token mới lưu bởi Java

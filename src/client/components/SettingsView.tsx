@@ -856,7 +856,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                         type="password"
                         value={googleClientSecret}
                         onChange={(e) => setGoogleClientSecret(e.target.value)}
-                        placeholder="Client Secret (tùy chọn)"
+                        placeholder="Client Secret (GOCSPX-... · bắt buộc)"
                         className="flex-1 min-w-0 px-3 py-2 rounded-xl border border-slate-300 text-xs font-mono"
                       />
                       <button

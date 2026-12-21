@@ -27,6 +27,7 @@ import java.net.Socket;
 import java.net.URL;
 import java.net.URLDecoder;
 import java.net.URLEncoder;
+import java.net.UnknownHostException;
 import java.nio.charset.StandardCharsets;
 import org.json.JSONObject;
 
@@ -36,9 +37,33 @@ public class MainActivity extends BridgeActivity {
     private static final String KEY_TOKEN_JSON = "google_oauth_token_json";
     private static final String RETURN_DEEP_LINK = "apphocngoaingu://oauth-done";
 
+    private static class PendingCodeExchange {
+        final String code;
+        final String clientId;
+        final String clientSecret;
+        final String redirectUri;
+        final String codeVerifier;
+
+        PendingCodeExchange(
+            String code,
+            String clientId,
+            String clientSecret,
+            String redirectUri,
+            String codeVerifier
+        ) {
+            this.code = code;
+            this.clientId = clientId;
+            this.clientSecret = clientSecret;
+            this.redirectUri = redirectUri;
+            this.codeVerifier = codeVerifier;
+        }
+    }
+
     private ServerSocket activeOAuthSocket = null;
     private volatile String pendingCallbackName = null;
     private volatile String pendingResultJson = null;
+    private PendingCodeExchange pendingCodeExchange = null;
+    private volatile boolean isExchangingInForeground = false;
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -75,12 +100,14 @@ public class MainActivity extends BridgeActivity {
     protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
+        triggerForegroundTokenExchangeIfNeeded();
         deliverPendingOAuthResult();
     }
 
     @Override
     public void onResume() {
         super.onResume();
+        triggerForegroundTokenExchangeIfNeeded();
         deliverPendingOAuthResult();
     }
 
@@ -104,6 +131,97 @@ public class MainActivity extends BridgeActivity {
         }
     }
 
+    /**
+     * Nhịp 2 (Foreground): CHỈ gọi `oauth2.googleapis.com/token` sau khi App đã quay về foreground
+     * qua `apphocngoaingu://oauth-done` để vượt qua cơ chế chặn mạng nền của Android 15 (One UI 7).
+     */
+    private void triggerForegroundTokenExchangeIfNeeded() {
+        final PendingCodeExchange task;
+        synchronized (this) {
+            if (pendingCodeExchange == null || isExchangingInForeground) {
+                return;
+            }
+            task = pendingCodeExchange;
+            pendingCodeExchange = null;
+            isExchangingInForeground = true;
+        }
+
+        new Thread(() -> {
+            JSONObject result = new JSONObject();
+            try {
+                // Chờ nhẹ 300ms để Android 15 nhả tường lửa mạng khi Activity vừa vào foreground
+                Thread.sleep(300);
+
+                JSONObject tokenJson = null;
+                Exception lastEx = null;
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    try {
+                        tokenJson = exchangeCodeForToken(
+                            task.code,
+                            task.clientId,
+                            task.clientSecret,
+                            task.redirectUri,
+                            task.codeVerifier
+                        );
+                        lastEx = null;
+                        break;
+                    } catch (UnknownHostException dnsEx) {
+                        lastEx = dnsEx;
+                        Thread.sleep(900);
+                    }
+                }
+                if (lastEx != null) {
+                    throw lastEx;
+                }
+                if (tokenJson == null) {
+                    throw new Exception("Không nhận được phản hồi token từ Google.");
+                }
+
+                String accessToken = tokenJson.optString("access_token", "");
+                String refreshToken = tokenJson.optString("refresh_token", "");
+                long expiresIn = tokenJson.optLong("expires_in", 3600L);
+                if (accessToken.isEmpty()) {
+                    throw new Exception("Google không trả về access_token.");
+                }
+
+                String email = fetchGoogleEmail(accessToken);
+
+                JSONObject stored = new JSONObject();
+                stored.put("accessToken", accessToken);
+                if (!refreshToken.isEmpty()) {
+                    stored.put("refreshToken", refreshToken);
+                }
+                stored.put("expiresAt", System.currentTimeMillis() + expiresIn * 1000L);
+                stored.put("email", email != null ? email : JSONObject.NULL);
+                stored.put("clientId", task.clientId);
+                if (task.clientSecret != null && !task.clientSecret.trim().isEmpty()) {
+                    stored.put("clientSecret", task.clientSecret.trim());
+                }
+
+                // Lưu an toàn vào SharedPreferences MODE_PRIVATE của App (ngoài SQLite & ngoài Backup)
+                getOAuthPrefs()
+                    .edit()
+                    .putString(KEY_TOKEN_JSON, stored.toString())
+                    .commit();
+
+                result.put("ok", true);
+                result.put("token", stored);
+                result.put("email", email != null ? email : JSONObject.NULL);
+            } catch (Exception ex) {
+                try {
+                    result.put("ok", false);
+                    result.put("error", ex.getMessage() != null ? ex.getMessage() : "Lỗi đổi Google token.");
+                } catch (Exception ignored) {
+                }
+            } finally {
+                isExchangingInForeground = false;
+            }
+
+            pendingResultJson = result.toString();
+            runOnUiThread(MainActivity.this::deliverPendingOAuthResult);
+        }).start();
+    }
+
     private void deliverPendingOAuthResult() {
         final String cb = pendingCallbackName;
         final String json = pendingResultJson;
@@ -122,7 +240,7 @@ public class MainActivity extends BridgeActivity {
                 "  window.dispatchEvent(new CustomEvent('android-oauth-updated'));" +
                 "}";
             webView.evaluateJavascript(js, null);
-        }, 180);
+        }, 120);
     }
 
     private static String readAllStream(InputStream is) throws Exception {
@@ -214,6 +332,10 @@ public class MainActivity extends BridgeActivity {
             final String callbackName
         ) {
             closeActiveSocket();
+            synchronized (MainActivity.this) {
+                pendingCodeExchange = null;
+                isExchangingInForeground = false;
+            }
             pendingCallbackName = callbackName;
             pendingResultJson = null;
 
@@ -230,8 +352,8 @@ public class MainActivity extends BridgeActivity {
                 final int port = server.getLocalPort();
                 final String redirectUri = "http://127.0.0.1:" + port + "/oauth2callback";
 
+                // Nhịp 1 (Background): CHỈ nhận code/state qua 127.0.0.1 (KHÔNG gọi mạng ra ngoài lúc đang ở nền)
                 new Thread(() -> {
-                    JSONObject result = new JSONObject();
                     try (Socket client = server.accept()) {
                         client.setSoTimeout(15000);
                         BufferedReader reader = new BufferedReader(
@@ -260,86 +382,43 @@ public class MainActivity extends BridgeActivity {
                             }
                         }
 
-                        boolean success = false;
                         String errorMsg = null;
-                        String email = null;
-
                         if (oauthError != null && !oauthError.isEmpty()) {
                             errorMsg = "Google OAuth bị từ chối: " + oauthError;
                         } else if (code == null || code.isEmpty()) {
                             errorMsg = "Không nhận được mã xác thực (code) từ Google.";
                         } else if (expectedState != null && !expectedState.equals(retState)) {
                             errorMsg = "Sai tham số bảo mật state từ Google.";
-                        } else {
-                            // Đổi code -> access_token + refresh_token TRỰC TIẾP TRONG JAVA (không bị WebView pause / CORS)
-                            try {
-                                JSONObject tokenJson = exchangeCodeForToken(
+                        }
+
+                        String html;
+                        if (errorMsg == null) {
+                            synchronized (MainActivity.this) {
+                                pendingCodeExchange = new PendingCodeExchange(
                                     code,
                                     clientId,
                                     clientSecret,
                                     redirectUri,
                                     codeVerifier
                                 );
-                                String accessToken = tokenJson.optString("access_token", "");
-                                String refreshToken = tokenJson.optString("refresh_token", "");
-                                long expiresIn = tokenJson.optLong("expires_in", 3600L);
-                                if (accessToken.isEmpty()) {
-                                    throw new Exception("Google không trả về access_token.");
-                                }
-
-                                email = fetchGoogleEmail(accessToken);
-
-                                JSONObject stored = new JSONObject();
-                                stored.put("accessToken", accessToken);
-                                if (!refreshToken.isEmpty()) {
-                                    stored.put("refreshToken", refreshToken);
-                                }
-                                stored.put("expiresAt", System.currentTimeMillis() + expiresIn * 1000L);
-                                stored.put("email", email != null ? email : JSONObject.NULL);
-                                stored.put("clientId", clientId);
-                                if (clientSecret != null && !clientSecret.trim().isEmpty()) {
-                                    stored.put("clientSecret", clientSecret.trim());
-                                }
-
-                                // Lưu an toàn vào SharedPreferences MODE_PRIVATE của App (ngoài SQLite & ngoài Backup)
-                                getOAuthPrefs()
-                                    .edit()
-                                    .putString(KEY_TOKEN_JSON, stored.toString())
-                                    .commit();
-
-                                result.put("ok", true);
-                                result.put("token", stored);
-                                result.put("email", email != null ? email : JSONObject.NULL);
-                                success = true;
-                            } catch (Exception tokenEx) {
-                                errorMsg = tokenEx.getMessage() != null ? tokenEx.getMessage() : "Lỗi đổi Google token.";
                             }
-                        }
-
-                        if (!success) {
-                            result.put("ok", false);
-                            result.put("error", errorMsg != null ? errorMsg : "Đăng nhập Google thất bại.");
-                        }
-
-                        String html;
-                        if (success) {
-                            String emailLine = email != null
-                                ? "<p style='font-size:15px;margin-top:8px'>Tài khoản: <b>" + escapeHtml(email) + "</b></p>"
-                                : "";
                             html = "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
                                 + "<body style='font-family:sans-serif;text-align:center;padding:48px 20px;background:#f0fdf4;color:#14532d'>"
-                                + "<h2>✅ Kết nối Google Drive thành công!</h2>"
-                                + emailLine
-                                + "<p style='color:#166534'>Đang tự động quay lại ứng dụng <b>AppHocNgoaiNgu</b>...</p>"
+                                + "<h2>✅ Đã xác thực Google!</h2>"
+                                + "<p style='color:#166534'>Bấm nút bên dưới để quay lại <b>AppHocNgoaiNgu</b> và hoàn tất lưu kết nối.</p>"
                                 + "<a href='" + RETURN_DEEP_LINK + "' style='display:inline-block;margin-top:20px;padding:14px 26px;background:#16a34a;color:#fff;text-decoration:none;border-radius:14px;font-weight:bold;font-size:15px'>Quay lại AppHocNgoaiNgu</a>"
-                                + "<script>setTimeout(function(){window.location.href='" + RETURN_DEEP_LINK + "';},500);</script>"
+                                + "<script>setTimeout(function(){window.location.href='" + RETURN_DEEP_LINK + "';},350);</script>"
                                 + "</body></html>";
                         } else {
+                            JSONObject errJson = new JSONObject();
+                            errJson.put("ok", false);
+                            errJson.put("error", errorMsg);
+                            pendingResultJson = errJson.toString();
+
                             html = "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
                                 + "<body style='font-family:sans-serif;text-align:center;padding:40px 20px;background:#fef2f2;color:#7f1d1d'>"
-                                + "<h2>❌ Kết nối Google thất bại</h2>"
+                                + "<h2>❌ Đăng nhập Google thất bại</h2>"
                                 + "<p style='font-size:13px;word-break:break-word;background:#fff;padding:12px;border-radius:10px;border:1px solid #fecaca'>" + escapeHtml(errorMsg) + "</p>"
-                                + "<p style='font-size:13px;color:#991b1b'>Mẹo: Kiểm tra đã nhập đủ cả <b>Client ID</b> và <b>Client Secret (GOCSPX-...)</b> của loại Desktop app chưa.</p>"
                                 + "<a href='" + RETURN_DEEP_LINK + "' style='display:inline-block;margin-top:16px;padding:12px 24px;background:#dc2626;color:#fff;text-decoration:none;border-radius:12px;font-weight:bold'>Quay lại AppHocNgoaiNgu</a>"
                                 + "</body></html>";
                         }
@@ -356,21 +435,27 @@ public class MainActivity extends BridgeActivity {
                         out.flush();
                     } catch (Exception ex) {
                         try {
-                            result.put("ok", false);
-                            result.put("error", ex.getMessage() != null ? ex.getMessage() : "timeout");
+                            JSONObject errJson = new JSONObject();
+                            errJson.put("ok", false);
+                            errJson.put("error", ex.getMessage() != null ? ex.getMessage() : "timeout");
+                            pendingResultJson = errJson.toString();
                         } catch (Exception ignored) {
                         }
                     } finally {
                         closeActiveSocket();
                     }
-
-                    pendingResultJson = result.toString();
-                    runOnUiThread(MainActivity.this::deliverPendingOAuthResult);
                 }).start();
 
                 return port;
             } catch (Exception e) {
                 return -1;
+            }
+        }
+
+        @JavascriptInterface
+        public boolean isExchangingToken() {
+            synchronized (MainActivity.this) {
+                return pendingCodeExchange != null || isExchangingInForeground;
             }
         }
 
@@ -382,6 +467,10 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void clearStoredToken() {
             getOAuthPrefs().edit().remove(KEY_TOKEN_JSON).commit();
+            synchronized (MainActivity.this) {
+                pendingCodeExchange = null;
+                isExchangingInForeground = false;
+            }
             pendingResultJson = null;
             pendingCallbackName = null;
         }
@@ -483,6 +572,10 @@ public class MainActivity extends BridgeActivity {
         @JavascriptInterface
         public void cancel() {
             closeActiveSocket();
+            synchronized (MainActivity.this) {
+                pendingCodeExchange = null;
+                isExchangingInForeground = false;
+            }
             pendingCallbackName = null;
             pendingResultJson = null;
         }
