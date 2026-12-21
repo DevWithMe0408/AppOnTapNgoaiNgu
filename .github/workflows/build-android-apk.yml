@@ -54,14 +54,14 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Run full test suite (Zero-Regression gate)
-        run: npm test
-
       - name: TypeScript typecheck
         run: npm run typecheck
 
       - name: Build web assets (dist/client)
         run: npm run build
+
+      - name: Run full test suite (Zero-Regression gate)
+        run: npm test
 
       - name: Ensure Android platform project exists
         run: |
