@@ -62,10 +62,25 @@ interface StoredAndroidToken {
 
 interface AndroidOAuthBridgeGlobal {
   AndroidOAuthBridge?: {
-    startLoopback(callbackName: string): number;
+    startOAuthFlow(
+      clientId: string,
+      clientSecret: string,
+      codeVerifier: string,
+      expectedState: string,
+      callbackName: string
+    ): number;
+    getStoredTokenJson(): string;
+    clearStoredToken(): void;
+    consumePendingAuthResult(): string;
+    refreshAccessToken(): string;
     openBrowser(url: string): void;
     cancel(): void;
   };
+}
+
+function getNativeOAuthBridge() {
+  if (typeof window === 'undefined') return undefined;
+  return (window as unknown as AndroidOAuthBridgeGlobal).AndroidOAuthBridge;
 }
 
 function base64UrlEncodeBytes(bytes: Uint8Array): string {
@@ -77,63 +92,52 @@ function base64UrlEncodeBytes(bytes: Uint8Array): string {
 }
 
 export async function refreshAndroidGoogleAccessToken(): Promise<string> {
+  const bridge = getNativeOAuthBridge();
+  if (bridge && typeof bridge.refreshAccessToken === 'function') {
+    const rawRes = bridge.refreshAccessToken();
+    const parsed = JSON.parse(rawRes) as {
+      ok?: boolean;
+      accessToken?: string;
+      error?: string;
+    };
+    if (parsed.ok && parsed.accessToken) {
+      return parsed.accessToken;
+    }
+    throw new Error(
+      parsed.error ||
+        'Chưa kết nối tài khoản Google trên Android. Hãy vào Cài đặt để đăng nhập Google.'
+    );
+  }
+
   const stored = getStoredAndroidGoogleToken();
   if (!stored) {
     throw new Error(
       'Chưa kết nối tài khoản Google trên Android. Hãy vào Cài đặt để đăng nhập Google.'
     );
   }
-
-  // Còn hạn > 60 giây thì dùng lại
   if (
     stored.accessToken &&
     (!stored.expiresAt || stored.expiresAt > Date.now() + 60_000)
   ) {
     return stored.accessToken;
   }
-
-  if (!stored.refreshToken || !stored.clientId) {
-    throw new Error(
-      'Phiên đăng nhập Google đã hết hạn. Vui lòng kết nối lại Google trong Cài đặt.'
-    );
-  }
-
-  const form = new URLSearchParams({
-    client_id: stored.clientId,
-    refresh_token: stored.refreshToken,
-    grant_type: 'refresh_token',
-  });
-  if (stored.clientSecret) {
-    form.set('client_secret', stored.clientSecret);
-  }
-
-  const res = await fetch('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: form.toString(),
-  });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(
-      `Không thể làm mới Google token trên Android (HTTP ${res.status}): ${errText.slice(0, 180)}`
-    );
-  }
-
-  const data = (await res.json()) as {
-    access_token: string;
-    expires_in?: number;
-  };
-  const next: StoredAndroidToken = {
-    ...stored,
-    accessToken: data.access_token,
-    expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
-  };
-  saveStoredAndroidGoogleToken(next);
-  return next.accessToken;
+  throw new Error(
+    'Phiên đăng nhập Google đã hết hạn. Vui lòng kết nối lại Google trong Cài đặt.'
+  );
 }
 
 export function getStoredAndroidGoogleToken(): StoredAndroidToken | null {
   try {
+    const bridge = getNativeOAuthBridge();
+    if (bridge && typeof bridge.getStoredTokenJson === 'function') {
+      const nativeRaw = bridge.getStoredTokenJson();
+      if (nativeRaw) {
+        const parsed = JSON.parse(nativeRaw) as StoredAndroidToken;
+        if (parsed?.accessToken || parsed?.refreshToken) {
+          return parsed;
+        }
+      }
+    }
     const raw = localStorage.getItem(ANDROID_TOKEN_STORAGE_KEY);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as StoredAndroidToken;
@@ -145,8 +149,14 @@ export function getStoredAndroidGoogleToken(): StoredAndroidToken | null {
 }
 
 export function saveStoredAndroidGoogleToken(token: StoredAndroidToken | null): void {
+  const bridge = getNativeOAuthBridge();
   if (!token) {
     localStorage.removeItem(ANDROID_TOKEN_STORAGE_KEY);
+    try {
+      bridge?.clearStoredToken();
+    } catch {
+      // ignore
+    }
   } else {
     localStorage.setItem(ANDROID_TOKEN_STORAGE_KEY, JSON.stringify(token));
   }
@@ -509,12 +519,11 @@ export const androidClientApi = {
     if (!clientId) {
       throw new Error('Vui lòng nhập Google OAuth Desktop Client ID.');
     }
-    const clientSecret = payload.clientSecret?.trim() || undefined;
-    const bridge = (window as unknown as AndroidOAuthBridgeGlobal)
-      .AndroidOAuthBridge;
-    if (!bridge) {
+    const clientSecret = payload.clientSecret?.trim() || '';
+    const bridge = getNativeOAuthBridge();
+    if (!bridge || typeof bridge.startOAuthFlow !== 'function') {
       throw new Error(
-        'Bản APK này chưa có cầu nối đăng nhập Google. Hãy cập nhật bản APK mới nhất.'
+        'Bản APK này chưa có cầu nối đăng nhập Google mới nhất. Hãy cập nhật bản APK mới.'
       );
     }
 
@@ -534,12 +543,61 @@ export const androidClientApi = {
 
     const callbackName = `__onAndroidOAuth_${Date.now()}`;
     const resultPromise = new Promise<{
-      code?: string;
-      state?: string;
+      ok?: boolean;
+      email?: string | null;
+      token?: StoredAndroidToken;
       error?: string;
     }>((resolve, reject) => {
-      const timer = window.setTimeout(() => {
+      let settled = false;
+      const cleanup = () => {
+        window.clearTimeout(timer);
         delete (window as unknown as Record<string, unknown>)[callbackName];
+        document.removeEventListener('visibilitychange', checkPendingOnReturn);
+        window.removeEventListener('focus', checkPendingOnReturn);
+      };
+
+      const finishFromJson = (rawJson: string) => {
+        if (settled || !rawJson) return;
+        settled = true;
+        cleanup();
+        try {
+          resolve(JSON.parse(rawJson));
+        } catch {
+          reject(new Error('Phản hồi OAuth từ Android không hợp lệ.'));
+        }
+      };
+
+      const checkPendingOnReturn = () => {
+        if (settled || document.visibilityState === 'hidden') return;
+        try {
+          const pending = bridge.consumePendingAuthResult();
+          if (pending) {
+            finishFromJson(pending);
+            return;
+          }
+          // Fallback: nếu SharedPreferences đã có token mới lưu bởi Java
+          const storedRaw = bridge.getStoredTokenJson();
+          if (storedRaw) {
+            const parsedToken = JSON.parse(storedRaw) as StoredAndroidToken;
+            if (parsedToken?.accessToken) {
+              settled = true;
+              cleanup();
+              resolve({
+                ok: true,
+                token: parsedToken,
+                email: parsedToken.email ?? null,
+              });
+            }
+          }
+        } catch {
+          // ignore
+        }
+      };
+
+      const timer = window.setTimeout(() => {
+        if (settled) return;
+        settled = true;
+        cleanup();
         bridge.cancel();
         reject(new Error('Hết thời gian chờ đăng nhập Google (2 phút).'));
       }, 125_000);
@@ -547,17 +605,21 @@ export const androidClientApi = {
       (window as unknown as Record<string, unknown>)[callbackName] = (
         rawJson: string
       ) => {
-        window.clearTimeout(timer);
-        delete (window as unknown as Record<string, unknown>)[callbackName];
-        try {
-          resolve(JSON.parse(rawJson));
-        } catch {
-          reject(new Error('Phản hồi OAuth từ Android không hợp lệ.'));
-        }
+        bridge.consumePendingAuthResult();
+        finishFromJson(rawJson);
       };
+
+      document.addEventListener('visibilitychange', checkPendingOnReturn);
+      window.addEventListener('focus', checkPendingOnReturn);
     });
 
-    const port = bridge.startLoopback(callbackName);
+    const port = bridge.startOAuthFlow(
+      clientId,
+      clientSecret,
+      verifier,
+      state,
+      callbackName
+    );
     if (port <= 0) {
       delete (window as unknown as Record<string, unknown>)[callbackName];
       throw new Error('Không khởi tạo được cổng loopback OAuth trên Android.');
@@ -578,64 +640,14 @@ export const androidClientApi = {
     bridge.openBrowser(authUrl.toString());
 
     const oauthRes = await resultPromise;
-    if (oauthRes.error) {
-      throw new Error(`Đăng nhập Google thất bại: ${oauthRes.error}`);
-    }
-    if (!oauthRes.code || oauthRes.state !== state) {
-      throw new Error('Phản hồi OAuth không hợp lệ (sai state hoặc thiếu code).');
+    if (!oauthRes.ok) {
+      throw new Error(oauthRes.error || 'Đăng nhập Google thất bại.');
     }
 
-    const form = new URLSearchParams({
-      code: oauthRes.code,
-      client_id: clientId,
-      redirect_uri: redirectUri,
-      grant_type: 'authorization_code',
-      code_verifier: verifier,
-    });
-    if (clientSecret) {
-      form.set('client_secret', clientSecret);
+    const email = oauthRes.email ?? oauthRes.token?.email ?? null;
+    if (oauthRes.token) {
+      saveStoredAndroidGoogleToken(oauthRes.token);
     }
-
-    const tokenRes = await fetch('https://oauth2.googleapis.com/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: form.toString(),
-    });
-    if (!tokenRes.ok) {
-      const txt = await tokenRes.text().catch(() => '');
-      throw new Error(
-        `Không đổi được Google token (HTTP ${tokenRes.status}): ${txt.slice(0, 180)}`
-      );
-    }
-
-    const tokenJson = (await tokenRes.json()) as {
-      access_token: string;
-      refresh_token?: string;
-      expires_in?: number;
-    };
-
-    let email: string | null = null;
-    try {
-      const userRes = await fetch(
-        'https://www.googleapis.com/oauth2/v3/userinfo',
-        { headers: { Authorization: `Bearer ${tokenJson.access_token}` } }
-      );
-      if (userRes.ok) {
-        const userJson = (await userRes.json()) as { email?: string };
-        email = userJson.email ?? null;
-      }
-    } catch {
-      // optional
-    }
-
-    saveStoredAndroidGoogleToken({
-      accessToken: tokenJson.access_token,
-      refreshToken: tokenJson.refresh_token,
-      expiresAt: Date.now() + (tokenJson.expires_in ?? 3600) * 1000,
-      email,
-      clientId,
-      clientSecret,
-    });
 
     const updated = await this.updateSettings({
       syncProvider: 'google_drive_appdata',

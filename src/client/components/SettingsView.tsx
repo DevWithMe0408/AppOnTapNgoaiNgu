@@ -139,13 +139,36 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   }, [settings]);
 
   useEffect(() => {
-    api
-      .getGoogleAuthStatus()
-      .then((res) => {
-        setGoogleConnected(Boolean(res.connected));
-        setGoogleConnectedEmail(res.email ?? null);
-      })
-      .catch(() => {});
+    const syncGoogleStatus = () => {
+      api
+        .getGoogleAuthStatus()
+        .then((res) => {
+          setGoogleConnected(Boolean(res.connected));
+          setGoogleConnectedEmail(res.email ?? null);
+          if (res.connected) {
+            setSyncProvider('google_drive_appdata');
+          }
+        })
+        .catch(() => {});
+    };
+
+    syncGoogleStatus();
+
+    const handleReturn = () => {
+      if (document.visibilityState === 'visible') {
+        syncGoogleStatus();
+      }
+    };
+    const handleNativeOAuthUpdated = () => syncGoogleStatus();
+
+    document.addEventListener('visibilitychange', handleReturn);
+    window.addEventListener('focus', syncGoogleStatus);
+    window.addEventListener('android-oauth-updated', handleNativeOAuthUpdated);
+    return () => {
+      document.removeEventListener('visibilitychange', handleReturn);
+      window.removeEventListener('focus', syncGoogleStatus);
+      window.removeEventListener('android-oauth-updated', handleNativeOAuthUpdated);
+    };
   }, []);
 
   const handleSave = async (e: React.FormEvent) => {

@@ -347,12 +347,27 @@ export const api = {
     tokenPath?: string;
   }> {
     if (isNativeAndroid()) {
-      return import('./client-api').then((mod) => {
+      return import('./client-api').then(async (mod) => {
         const stored = mod.getStoredAndroidGoogleToken();
-        return mod.androidClientApi.getSettings().then((res) => ({
-          connected: Boolean(stored?.accessToken || stored?.refreshToken),
-          email: stored?.email ?? res.settings.googleAccountEmail,
-        }));
+        const connected = Boolean(stored?.accessToken || stored?.refreshToken);
+        const res = await mod.androidClientApi.getSettings();
+        const email = stored?.email ?? res.settings.googleAccountEmail;
+        if (
+          connected &&
+          (res.settings.syncProvider !== 'google_drive_appdata' ||
+            (email && res.settings.googleAccountEmail !== email))
+        ) {
+          await mod.androidClientApi
+            .updateSettings({
+              syncProvider: 'google_drive_appdata',
+              googleAccountEmail: email,
+            })
+            .catch(() => undefined);
+        }
+        return {
+          connected,
+          email,
+        };
       });
     }
     return requestJson('/api/sync/google/status');
