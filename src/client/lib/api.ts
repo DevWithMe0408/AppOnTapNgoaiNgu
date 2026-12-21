@@ -347,12 +347,13 @@ export const api = {
     tokenPath?: string;
   }> {
     if (isNativeAndroid()) {
-      return loadAndroidApi().then((m) =>
-        m.getSettings().then((res) => ({
-          connected: Boolean(res.settings.googleAccountEmail),
-          email: res.settings.googleAccountEmail,
-        }))
-      );
+      return import('./client-api').then((mod) => {
+        const stored = mod.getStoredAndroidGoogleToken();
+        return mod.androidClientApi.getSettings().then((res) => ({
+          connected: Boolean(stored?.accessToken || stored?.refreshToken),
+          email: stored?.email ?? res.settings.googleAccountEmail,
+        }));
+      });
     }
     return requestJson('/api/sync/google/status');
   },

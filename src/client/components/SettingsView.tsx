@@ -94,6 +94,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [googleClientId, setGoogleClientId] = useState('');
   const [googleClientSecret, setGoogleClientSecret] = useState('');
   const [googleConnecting, setGoogleConnecting] = useState(false);
+  const [googleConnected, setGoogleConnected] = useState(false);
   const [googleConnectedEmail, setGoogleConnectedEmail] = useState<string | null>(
     null
   );
@@ -129,6 +130,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     setLocalTtsRate(settings.ttsRate);
     setSyncProvider(settings.syncProvider ?? (settings.syncFolderPath ? 'local_folder' : 'none'));
     setGoogleConnectedEmail(settings.googleAccountEmail ?? null);
+    if (settings.googleAccountEmail) {
+      setGoogleConnected(true);
+    }
     setSyncFolderPath(settings.syncFolderPath ?? '');
     setAutoSyncEnabled(settings.autoSyncEnabled);
     setAutoSyncIntervalMinutes(settings.autoSyncIntervalMinutes);
@@ -138,9 +142,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     api
       .getGoogleAuthStatus()
       .then((res) => {
-        if (res.connected) {
-          setGoogleConnectedEmail(res.email);
-        }
+        setGoogleConnected(Boolean(res.connected));
+        setGoogleConnectedEmail(res.email ?? null);
       })
       .catch(() => {});
   }, []);
@@ -265,14 +268,21 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         clientId: googleClientId.trim(),
         clientSecret: googleClientSecret.trim() || undefined,
       });
-      setGoogleConnectedEmail(res.email);
+      setGoogleConnected(true);
+      setGoogleConnectedEmail(res.email ?? null);
       setSyncProvider('google_drive_appdata');
       onSettingsUpdated(res.settings, res.todayProgress);
       toast.success('Đã kết nối Google Drive AppData!', {
-        description: res.email ? `Tài khoản: ${res.email}` : undefined,
+        description: res.email ? `Tài khoản: ${res.email}` : 'Sẵn sàng đồng bộ.',
       });
-    } catch {
-      // handled by api toast
+    } catch (err) {
+      toast.error('Kết nối Google thất bại', {
+        description:
+          err instanceof Error
+            ? err.message
+            : 'Vui lòng kiểm tra Client ID & Client Secret.',
+        hint: 'Với loại Desktop app, hãy dán đủ cả Client ID (.apps.googleusercontent.com) và Client Secret (GOCSPX-...).',
+      });
     } finally {
       setGoogleConnecting(false);
     }
@@ -281,6 +291,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const handleDisconnectGoogle = async () => {
     try {
       const res = await api.disconnectGoogle();
+      setGoogleConnected(false);
       setGoogleConnectedEmail(null);
       setSyncProvider(res.settings.syncProvider);
       onSettingsUpdated(res.settings, res.todayProgress);
@@ -774,16 +785,18 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <div className="text-xs text-slate-700">
                     Trạng thái Google:{' '}
-                    {googleConnectedEmail ? (
+                    {googleConnected ? (
                       <strong className="text-emerald-700">
-                        Đã kết nối ({googleConnectedEmail})
+                        {googleConnectedEmail
+                          ? `Đã kết nối (${googleConnectedEmail})`
+                          : 'Đã kết nối Google Drive'}
                       </strong>
                     ) : (
                       <strong className="text-amber-700">Chưa đăng nhập</strong>
                     )}
                   </div>
                   <div className="flex flex-wrap items-center gap-2">
-                    {googleConnectedEmail && (
+                    {googleConnected && (
                       <button
                         type="button"
                         onClick={handleDisconnectGoogle}
@@ -795,7 +808,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                     <button
                       type="button"
                       onClick={handleDownloadCloudBackup}
-                      disabled={downloadingCloud || !googleConnectedEmail}
+                      disabled={downloadingCloud || !googleConnected}
                       className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 text-xs font-semibold disabled:opacity-50 cursor-pointer"
                     >
                       <Download className="w-3.5 h-3.5" />
@@ -806,7 +819,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   </div>
                 </div>
 
-                {!googleConnectedEmail && (
+                {!googleConnected && (
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
                     <input
                       type="text"
@@ -903,7 +916,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                   syncingNow ||
                   syncProvider === 'none' ||
                   (syncProvider === 'local_folder' && !syncFolderPath.trim()) ||
-                  (syncProvider === 'google_drive_appdata' && !googleConnectedEmail)
+                  (syncProvider === 'google_drive_appdata' && !googleConnected)
                 }
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold transition cursor-pointer"
               >

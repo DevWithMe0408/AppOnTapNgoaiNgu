@@ -49,6 +49,9 @@ export const App: React.FC = () => {
   const [syncingNow, setSyncingNow] = useState(false);
   const [cloudUpdateBanner, setCloudUpdateBanner] = useState(false);
   const [refreshQueueSignal, setRefreshQueueSignal] = useState(0);
+  const [pullDistance, setPullDistance] = useState(0);
+  const [isPullRefreshing, setIsPullRefreshing] = useState(false);
+  const touchStartYRef = useRef<number | null>(null);
 
   const appliedInitialLangRef = useRef(false);
   const settingsRef = useRef<AppSettingsDTO | null>(null);
@@ -263,8 +266,75 @@ export const App: React.FC = () => {
     }
   };
 
+  const handlePullRefresh = useCallback(async () => {
+    if (isPullRefreshing) return;
+    setIsPullRefreshing(true);
+    try {
+      await Promise.all([refreshStats(), refreshSettings(false)]);
+      const current = settingsRef.current;
+      if (
+        current?.syncProvider === 'google_drive_appdata' ||
+        current?.syncFolderPath
+      ) {
+        const status = await api
+          .getSyncStatus({ silentErrorToast: true })
+          .catch(() => null);
+        if (status?.reachable && status.hasRemoteUpdate) {
+          const pulled = await api
+            .pullSync({ silentErrorToast: true })
+            .catch(() => null);
+          if (pulled?.pulled) {
+            setSettings(pulled.settings);
+            setTodayProgress(pulled.todayProgress);
+            setTtsRate(pulled.settings.ttsRate);
+            const nextStats = await api.getStats().catch(() => null);
+            if (nextStats) setStats(nextStats);
+            setCloudUpdateBanner(true);
+          }
+        }
+      }
+      toast.success('Đã làm mới dữ liệu!');
+    } finally {
+      setIsPullRefreshing(false);
+      setPullDistance(0);
+    }
+  }, [isPullRefreshing, refreshStats, refreshSettings]);
+
+  const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (window.scrollY <= 0 && !isPullRefreshing && e.touches.length === 1) {
+      touchStartYRef.current = e.touches[0].clientY;
+    } else {
+      touchStartYRef.current = null;
+    }
+  };
+
+  const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (touchStartYRef.current === null || isPullRefreshing) return;
+    const dy = e.touches[0].clientY - touchStartYRef.current;
+    if (dy > 0 && window.scrollY <= 0) {
+      setPullDistance(Math.min(90, dy * 0.55));
+    } else {
+      setPullDistance(0);
+    }
+  };
+
+  const handleTouchEnd = () => {
+    if (touchStartYRef.current === null) return;
+    touchStartYRef.current = null;
+    if (pullDistance >= 58) {
+      handlePullRefresh();
+    } else {
+      setPullDistance(0);
+    }
+  };
+
   return (
-    <div className="min-h-screen flex flex-col bg-slate-50">
+    <div
+      className="min-h-screen flex flex-col bg-slate-50"
+      onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
+      onTouchEnd={handleTouchEnd}
+    >
       {/* Thanh điều hướng cố định trên cùng */}
       <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
         <div className="max-w-5xl mx-auto px-2.5 sm:px-4 h-14 flex items-center justify-between gap-1.5 sm:gap-3">
@@ -452,6 +522,22 @@ export const App: React.FC = () => {
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {(pullDistance > 12 || isPullRefreshing) && (
+        <div
+          className="flex items-center justify-center overflow-hidden transition-all duration-150 bg-indigo-50/80 border-b border-indigo-100 text-indigo-700 text-xs font-semibold"
+          style={{ height: isPullRefreshing ? 40 : Math.min(44, pullDistance) }}
+        >
+          <RefreshCw
+            className={`w-3.5 h-3.5 mr-1.5 ${isPullRefreshing ? 'animate-spin' : ''}`}
+          />
+          {isPullRefreshing
+            ? 'Đang tải lại dữ liệu...'
+            : pullDistance >= 58
+              ? 'Thả ra để tải lại'
+              : 'Kéo xuống để tải lại'}
         </div>
       )}
 

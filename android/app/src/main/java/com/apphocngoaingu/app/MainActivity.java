@@ -118,9 +118,21 @@ public class MainActivity extends BridgeActivity {
                         }
 
                         boolean hasCode = result.has("code") && !result.optString("code").isEmpty();
+                        String appIntentUrl = "intent://open#Intent;scheme=com.apphocngoaingu.app;package=com.apphocngoaingu.app;action=android.intent.action.MAIN;category=android.intent.category.LAUNCHER;end";
                         String html = hasCode
-                            ? "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='font-family:sans-serif;text-align:center;padding:48px 20px;background:#f0fdf4;color:#14532d'><h2>✅ Kết nối Google Drive thành công!</h2><p>Bạn có thể đóng tab này và quay lại ứng dụng <b>AppHocNgoaiNgu</b>.</p></body></html>"
-                            : "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head><body style='font-family:sans-serif;text-align:center;padding:48px 20px;background:#fef2f2;color:#7f1d1d'><h2>❌ Đăng nhập bị hủy hoặc thất bại</h2><p>Hãy quay lại ứng dụng và thử lại.</p></body></html>";
+                            ? "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+                              + "<body style='font-family:sans-serif;text-align:center;padding:48px 20px;background:#f0fdf4;color:#14532d'>"
+                              + "<h2>✅ Kết nối Google Drive thành công!</h2>"
+                              + "<p>Đang quay lại ứng dụng <b>AppHocNgoaiNgu</b>...</p>"
+                              + "<a id='backBtn' href='" + appIntentUrl + "' style='display:inline-block;margin-top:20px;padding:12px 24px;background:#16a34a;color:#fff;text-decoration:none;border-radius:12px;font-weight:bold'>Quay lại AppHocNgoaiNgu</a>"
+                              + "<script>setTimeout(function(){window.location.href='" + appIntentUrl + "';},400);</script>"
+                              + "</body></html>"
+                            : "<!doctype html><html><head><meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'></head>"
+                              + "<body style='font-family:sans-serif;text-align:center;padding:48px 20px;background:#fef2f2;color:#7f1d1d'>"
+                              + "<h2>❌ Đăng nhập bị hủy hoặc thất bại</h2>"
+                              + "<p>Hãy quay lại ứng dụng và thử lại.</p>"
+                              + "<a href='" + appIntentUrl + "' style='display:inline-block;margin-top:20px;padding:12px 24px;background:#dc2626;color:#fff;text-decoration:none;border-radius:12px;font-weight:bold'>Quay lại AppHocNgoaiNgu</a>"
+                              + "</body></html>";
                         byte[] bodyBytes = html.getBytes(StandardCharsets.UTF_8);
                         String response =
                             "HTTP/1.1 200 OK\r\n" +
