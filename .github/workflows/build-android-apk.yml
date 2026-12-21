@@ -40,7 +40,16 @@ jobs:
             SDKMANAGER="$(command -v sdkmanager)"
           fi
           yes | "$SDKMANAGER" --licenses >/dev/null || true
-          "$SDKMANAGER" "platform-tools" "platforms;android-37" "build-tools;36.0.0" || "$SDKMANAGER" "platform-tools" "platforms;android-37"
+          "$SDKMANAGER" "platform-tools"
+          echo "Available Android 36/37 platforms:"
+          "$SDKMANAGER" --list | grep -E "^\s*platforms;android-3[67]" | head -n 10 || true
+          MATCHED_PLATFORM="$("$SDKMANAGER" --list | awk '/platforms;android-37(\.0)?[[:space:]]/{print $1; exit}')"
+          if [ -n "$MATCHED_PLATFORM" ]; then
+            echo "Installing $MATCHED_PLATFORM..."
+            "$SDKMANAGER" "$MATCHED_PLATFORM"
+          else
+            echo "Exact platforms;android-37 package not listed; letting AGP/Gradle resolve SDK automatically."
+          fi
 
       - name: Install dependencies
         run: npm ci
