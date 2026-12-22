@@ -6,6 +6,7 @@ import {
 import type {
   AppSettingsDTO,
   Language,
+  PhraseHighlight,
   ReviewGrade,
   SentenceRole,
   SentenceToken,
@@ -17,7 +18,13 @@ import type {
   SyncBackupReviewLog,
   SyncBackupSentence,
   SyncBackupVocabItem,
+  SyncConflictCardSnapshot,
+  SyncConflictChoice,
+  SyncConflictItemDTO,
+  SyncConflictKind,
   SyncMergeResultDTO,
+  SyncMeta,
+  SyncPreviewDTO,
 } from '../../shared/types';
 import { calculateNextSrsState, createInitialSrsState } from '../../shared/srs';
 import { syncPairNextReviewAt } from '../repositories/sentence.repo';
@@ -53,6 +60,8 @@ interface DbSentenceRow {
   next_review_at: string;
   content_updated_at: string | null;
   deleted_at: string | null;
+  synced_content_hash?: string | null;
+  synced_deleted_at?: string | null;
 }
 
 interface DbVocabRow {
@@ -407,13 +416,347 @@ function replaySrsForSentence(
   return state;
 }
 
+function loadLocalPhrasesBySentenceId(
+  db: SqlDatabasePort
+): Map<number, PhraseHighlight[]> {
+  const phraseRows = db
+    .prepare(
+      `SELECT sp.*, v.base_vi, v.base_target
+       FROM sentence_phrases sp
+       LEFT JOIN vocab_items v ON v.id = sp.vocab_id
+       ORDER BY sp.sentence_id ASC, sp.color_slot ASC, sp.id ASC`
+    )
+    .all() as unknown as Array<
+    DbPhraseRow & { base_vi?: string | null; base_target?: string | null }
+  >;
+
+  const map = new Map<number, PhraseHighlight[]>();
+  for (const pr of phraseRows) {
+    const sid = Number(pr.sentence_id);
+    const list = map.get(sid) ?? [];
+    list.push({
+      id: Number(pr.id),
+      vocabId: pr.vocab_id !== null ? Number(pr.vocab_id) : null,
+      colorSlot: Number(pr.color_slot),
+      viHighlightText: pr.vi_highlight_text,
+      viStartIdx: Number(pr.vi_start_idx),
+      viEndIdx: Number(pr.vi_end_idx),
+      targetPhraseText: pr.target_phrase_text,
+      targetWordIndices: JSON.parse(pr.target_word_indices_json) as number[],
+      baseVi: pr.base_vi ?? undefined,
+      baseTarget: pr.base_target ?? undefined,
+    });
+    map.set(sid, list);
+  }
+  return map;
+}
+
+type ThreeWayClassification =
+  | 'UNCHANGED'
+  | 'FAST_FORWARD_PULL_UPDATE'
+  | 'FAST_FORWARD_PULL_DELETE'
+  | 'FAST_FORWARD_PUSH_UPDATE'
+  | 'FAST_FORWARD_PUSH_DELETE'
+  | 'CONFLICT';
+
+function classifyThreeWaySentence(
+  local: DbSentenceRow,
+  remote: SyncBackupSentence
+): { status: ThreeWayClassification; conflictKind?: SyncConflictKind } {
+  const localDeleted = Boolean(local.deleted_at);
+  const remoteDeleted = Boolean(remote.deletedAt);
+  const sameState =
+    local.content_hash === remote.contentHash &&
+    localDeleted === remoteDeleted &&
+    local.sentence_role === remote.sentenceRole &&
+    Number(local.has_answer) === (remote.hasAnswer ? 1 : 0);
+
+  if (sameState) {
+    return { status: 'UNCHANGED' };
+  }
+
+  const baseHash = local.synced_content_hash ?? null;
+  const baseDeleted = Boolean(local.synced_deleted_at);
+  const hasBaseline = baseHash !== null;
+
+  if (hasBaseline) {
+    const localChanged =
+      local.content_hash !== baseHash || localDeleted !== baseDeleted;
+    const remoteChanged =
+      remote.contentHash !== baseHash || remoteDeleted !== baseDeleted;
+
+    if (!localChanged && remoteChanged) {
+      return {
+        status: remoteDeleted
+          ? 'FAST_FORWARD_PULL_DELETE'
+          : 'FAST_FORWARD_PULL_UPDATE',
+      };
+    }
+
+    if (localChanged && !remoteChanged) {
+      return {
+        status: localDeleted
+          ? 'FAST_FORWARD_PUSH_DELETE'
+          : 'FAST_FORWARD_PUSH_UPDATE',
+      };
+    }
+
+    // Cả 2 bên đều thay đổi so với lần sync gần nhất -> Xung đột thật!
+    if (localDeleted && !remoteDeleted) {
+      return { status: 'CONFLICT', conflictKind: 'delete_vs_edit' };
+    }
+    if (!localDeleted && remoteDeleted) {
+      return { status: 'CONFLICT', conflictKind: 'edit_vs_delete' };
+    }
+    return { status: 'CONFLICT', conflictKind: 'edit_vs_edit' };
+  }
+
+  // Chưa có mốc baseline (lần đầu ghép 2 máy đã có sẵn cùng 1 câu khác nội dung)
+  if (localDeleted && !remoteDeleted) {
+    return { status: 'CONFLICT', conflictKind: 'delete_vs_edit' };
+  }
+  if (!localDeleted && remoteDeleted) {
+    return { status: 'CONFLICT', conflictKind: 'edit_vs_delete' };
+  }
+  return { status: 'CONFLICT', conflictKind: 'first_sync_mismatch' };
+}
+
+function buildLocalConflictSnapshot(
+  row: DbSentenceRow,
+  phrases: PhraseHighlight[]
+): SyncConflictCardSnapshot {
+  return {
+    viText: row.vi_text,
+    targetText: row.target_text,
+    phrases,
+    note: row.note ?? null,
+    sentenceRole: row.sentence_role,
+    hasAnswer: Number(row.has_answer) === 1,
+    deletedAt: row.deleted_at ?? null,
+    contentUpdatedAt: row.content_updated_at ?? row.created_at,
+    status: row.status,
+    memoryLevel: Number(row.memory_level),
+    repetitionCount: Number(row.repetition_count),
+  };
+}
+
+function buildRemoteConflictSnapshot(
+  rs: SyncBackupSentence
+): SyncConflictCardSnapshot {
+  return {
+    viText: rs.viText,
+    targetText: rs.targetText,
+    phrases: (rs.phrases ?? []).map((p) => ({
+      colorSlot: p.colorSlot,
+      viHighlightText: p.viHighlightText,
+      viStartIdx: p.viStartIdx,
+      viEndIdx: p.viEndIdx,
+      targetPhraseText: p.targetPhraseText,
+      targetWordIndices: p.targetWordIndices,
+    })),
+    note: rs.note ?? null,
+    sentenceRole: rs.sentenceRole,
+    hasAnswer: Boolean(rs.hasAnswer),
+    deletedAt: rs.deletedAt ?? null,
+    contentUpdatedAt: rs.contentUpdatedAt ?? rs.createdAt,
+    status: rs.status,
+    memoryLevel: rs.memoryLevel,
+    repetitionCount: rs.repetitionCount,
+  };
+}
+
+/**
+ * Cập nhật mốc `synced_content_hash` & `synced_deleted_at` sau khi đồng bộ thành công.
+ * Nếu truyền `onlySentenceIds`, chỉ đánh dấu những câu đó; mặc định đánh dấu toàn bộ bảng `sentences`.
+ */
+export function snapshotSyncedHashes(
+  db: SqlDatabasePort,
+  onlySentenceIds?: number[]
+): void {
+  if (!onlySentenceIds) {
+    db.exec(
+      `UPDATE sentences
+       SET synced_content_hash = content_hash,
+           synced_deleted_at = deleted_at;`
+    );
+    return;
+  }
+  if (onlySentenceIds.length === 0) return;
+  const stmt = db.prepare(
+    `UPDATE sentences
+     SET synced_content_hash = content_hash,
+         synced_deleted_at = deleted_at
+     WHERE id = ?`
+  );
+  for (const id of onlySentenceIds) {
+    stmt.run(id);
+  }
+}
+
+/**
+ * Phân tích thay đổi 3 chiều (Dry-run, KHÔNG ghi vào DB) giữa dữ liệu Local và gói Cloud trên Drive.
+ * Chỉ gắn cờ `conflicts` khi có **Xung đột thật (True Conflict)** — thay đổi 1 chiều sẽ tự động fast-forward.
+ */
+export function analyzeSyncDiff(
+  db: SqlDatabasePort,
+  remoteInput: SyncBackupPayload | null,
+  remoteMeta: SyncMeta | null = null
+): SyncPreviewDTO {
+  const settings = getSettings(db);
+  const localRows = db
+    .prepare('SELECT * FROM sentences ORDER BY id ASC')
+    .all() as unknown as DbSentenceRow[];
+
+  if (!remoteInput) {
+    const activeLocal = localRows.filter((r) => !r.deleted_at);
+    return {
+      hasRemoteData: false,
+      remoteMeta,
+      remoteRevision: remoteMeta?.revision ?? null,
+      localDeviceName: settings.deviceName,
+      remoteDeviceName: remoteMeta?.deviceName ?? null,
+      incomingNewCount: 0,
+      outgoingNewCount: activeLocal.length,
+      autoPullUpdateCount: 0,
+      autoPushUpdateCount: 0,
+      autoPullDeleteCount: 0,
+      autoPushDeleteCount: 0,
+      incomingReviewLogsCount: 0,
+      conflicts: [],
+    };
+  }
+
+  const remote = validateBackupPayload(remoteInput);
+  const localPhrasesById = loadLocalPhrasesBySentenceId(db);
+
+  const localBySyncUid = new Map<string, DbSentenceRow>();
+  const localByTargetDedupActive = new Map<string, DbSentenceRow>();
+  for (const row of localRows) {
+    if (row.sync_uid) localBySyncUid.set(row.sync_uid, row);
+    if (!row.deleted_at && !localByTargetDedupActive.has(row.target_dedup_key)) {
+      localByTargetDedupActive.set(row.target_dedup_key, row);
+    }
+  }
+
+  const matchedLocalIds = new Set<number>();
+  let incomingNewCount = 0;
+  let autoPullUpdateCount = 0;
+  let autoPushUpdateCount = 0;
+  let autoPullDeleteCount = 0;
+  let autoPushDeleteCount = 0;
+  const conflicts: SyncConflictItemDTO[] = [];
+
+  for (const rs of remote.sentences) {
+    // Chỉ khớp bằng `sync_uid`, fallback an toàn sang `target_dedup_key` (còn sống). Bỏ hẳn fallback `external_id`!
+    const matchedLocal =
+      localBySyncUid.get(rs.syncUid) ??
+      (!rs.deletedAt ? localByTargetDedupActive.get(rs.targetDedupKey) : undefined);
+
+    if (!matchedLocal) {
+      if (!rs.deletedAt) {
+        incomingNewCount++;
+      }
+      continue;
+    }
+
+    matchedLocalIds.add(Number(matchedLocal.id));
+    const classified = classifyThreeWaySentence(matchedLocal, rs);
+
+    switch (classified.status) {
+      case 'UNCHANGED':
+        break;
+      case 'FAST_FORWARD_PULL_UPDATE':
+        autoPullUpdateCount++;
+        break;
+      case 'FAST_FORWARD_PULL_DELETE':
+        autoPullDeleteCount++;
+        break;
+      case 'FAST_FORWARD_PUSH_UPDATE':
+        autoPushUpdateCount++;
+        break;
+      case 'FAST_FORWARD_PUSH_DELETE':
+        autoPushDeleteCount++;
+        break;
+      case 'CONFLICT':
+        conflicts.push({
+          conflictKey: rs.syncUid,
+          lang: rs.lang,
+          pairGroupId: matchedLocal.pair_group_id ?? rs.pairGroupId ?? null,
+          pairOrder: (Number(matchedLocal.pair_order) === 2 ? 2 : 1) as 1 | 2,
+          kind: classified.conflictKind ?? 'edit_vs_edit',
+          local: buildLocalConflictSnapshot(
+            matchedLocal,
+            localPhrasesById.get(Number(matchedLocal.id)) ?? []
+          ),
+          remote: buildRemoteConflictSnapshot(rs),
+        });
+        break;
+    }
+  }
+
+  // Sắp xếp xung đột để các câu thuộc cùng pair_group_id nằm liền kề (pair_order 1 -> 2)
+  conflicts.sort((a, b) => {
+    const ga = a.pairGroupId ?? a.conflictKey;
+    const gb = b.pairGroupId ?? b.conflictKey;
+    if (ga !== gb) return ga.localeCompare(gb);
+    return a.pairOrder - b.pairOrder;
+  });
+
+  let outgoingNewCount = 0;
+  for (const row of localRows) {
+    if (!matchedLocalIds.has(Number(row.id)) && !row.deleted_at) {
+      outgoingNewCount++;
+    }
+  }
+
+  const allLocalLogUids = new Set(
+    (
+      db
+        .prepare('SELECT log_uid FROM review_logs WHERE log_uid IS NOT NULL')
+        .all() as Array<{ log_uid: string }>
+    ).map((r) => r.log_uid)
+  );
+  let incomingReviewLogsCount = 0;
+  for (const rl of remote.reviewLogs) {
+    if (!allLocalLogUids.has(rl.logUid)) {
+      incomingReviewLogsCount++;
+    }
+  }
+
+  return {
+    hasRemoteData: true,
+    remoteMeta,
+    remoteRevision: remoteMeta?.revision ?? null,
+    localDeviceName: settings.deviceName,
+    remoteDeviceName: remote.deviceName ?? remoteMeta?.deviceName ?? null,
+    incomingNewCount,
+    outgoingNewCount,
+    autoPullUpdateCount,
+    autoPushUpdateCount,
+    autoPullDeleteCount,
+    autoPushDeleteCount,
+    incomingReviewLogsCount,
+    conflicts,
+  };
+}
+
+export interface MergeBackupOptions {
+  mode?: 'merge' | 'replace';
+  resolutions?: Record<string, SyncConflictChoice>;
+  /**
+   * Nếu `true`, tự động cập nhật `synced_content_hash` cho các câu đã hợp nhất khớp với remote
+   * (dùng khi Pull hoặc Push hoàn tất).
+   */
+  updateSyncedBaseline?: boolean;
+}
+
 /**
  * Hợp nhất hoặc khôi phục gói Backup/Sync vào SQLite trong **1 Transaction duy nhất**.
  */
 export function mergeBackupIntoDb(
   db: SqlDatabasePort,
   remoteInput: SyncBackupPayload,
-  options: { mode?: 'merge' | 'replace' } = {},
+  options: MergeBackupOptions = {},
   now: Date = new Date()
 ): SyncMergeResultDTO {
   const remote = validateBackupPayload(remoteInput);
@@ -511,15 +854,13 @@ export function mergeBackupIntoDb(
       .all() as unknown as DbSentenceRow[];
 
     const localBySyncUid = new Map<string, DbSentenceRow>();
-    const localByExtId = new Map<string, DbSentenceRow>();
-    const localByTargetDedup = new Map<string, DbSentenceRow>();
+    const localByTargetDedupActive = new Map<string, DbSentenceRow>();
 
     for (const row of localRows) {
       if (row.sync_uid) localBySyncUid.set(row.sync_uid, row);
-      if (row.external_id) {
-        localByExtId.set(`${row.lang}::${row.external_id}::${row.sentence_role}`, row);
+      if (!row.deleted_at && !localByTargetDedupActive.has(row.target_dedup_key)) {
+        localByTargetDedupActive.set(row.target_dedup_key, row);
       }
-      localByTargetDedup.set(row.target_dedup_key, row);
     }
 
     // Maps remote sentenceSyncUid -> local sentenceId
@@ -528,6 +869,7 @@ export function mergeBackupIntoDb(
     const localSentenceCreatedAt = new Map<number, string>();
     const localSentenceLastReviewed = new Map<number, string | null>();
     const affectedPairGroups = new Set<string>();
+    const syncedBaselineIds: number[] = [];
 
     // Track local existing log_uids per sentence before inserting remote logs
     const existingLogUidsBySentence = new Map<number, Set<string>>();
@@ -550,8 +892,8 @@ export function mergeBackupIntoDb(
          content_hash, search_norm, note,
          status, memory_level, repetition_count, interval_days, ease_factor, lapse_count,
          created_at, last_reviewed_at, next_review_at,
-         content_updated_at, deleted_at
-       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+         content_updated_at, deleted_at, synced_content_hash, synced_deleted_at
+       ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
     );
 
     const insertedRemoteOnlySentenceIds = new Set<number>();
@@ -559,12 +901,10 @@ export function mergeBackupIntoDb(
     for (const rs of remote.sentences) {
       remoteSentenceMap.set(rs.syncUid, rs);
 
+      // Khớp bằng `sync_uid` là chính, chỉ fallback `target_dedup_key` (còn sống). Bỏ hẳn fallback `external_id`!
       const matchedLocal =
         localBySyncUid.get(rs.syncUid) ??
-        (rs.externalId
-          ? localByExtId.get(`${rs.lang}::${rs.externalId}::${rs.sentenceRole}`)
-          : undefined) ??
-        localByTargetDedup.get(rs.targetDedupKey);
+        (!rs.deletedAt ? localByTargetDedupActive.get(rs.targetDedupKey) : undefined);
 
       if (!matchedLocal) {
         const res = insertSentenceStmt.run(
@@ -593,7 +933,9 @@ export function mergeBackupIntoDb(
           rs.lastReviewedAt,
           rs.nextReviewAt || nowIso,
           rs.contentUpdatedAt ?? rs.createdAt ?? nowIso,
-          rs.deletedAt ?? null
+          rs.deletedAt ?? null,
+          options.updateSyncedBaseline ? rs.contentHash : null,
+          options.updateSyncedBaseline ? (rs.deletedAt ?? null) : null
         );
         const newId = Number(res.lastInsertRowid);
         replacePhrasesForSentence(db, newId, rs.lang, rs.phrases ?? [], vocabIdMap);
@@ -614,10 +956,12 @@ export function mergeBackupIntoDb(
       if (matchedLocal.pair_group_id) affectedPairGroups.add(matchedLocal.pair_group_id);
       if (rs.pairGroupId) affectedPairGroups.add(rs.pairGroupId);
 
-      // Content merge theo `content_updated_at`
+      const resolutionChoice = options.resolutions?.[rs.syncUid];
+      const classified = classifyThreeWaySentence(matchedLocal, rs);
       const remoteContentTime = rs.contentUpdatedAt ?? rs.createdAt;
       const localContentTime = matchedLocal.content_updated_at ?? matchedLocal.created_at;
-      if (compareIso(remoteContentTime, localContentTime) > 0) {
+
+      const applyRemoteContent = (effectiveUpdatedAt: string, applyDeletedState: boolean) => {
         db.prepare(
           `UPDATE sentences
            SET external_id = COALESCE(?, external_id),
@@ -633,7 +977,8 @@ export function mergeBackupIntoDb(
                content_hash = ?,
                search_norm = ?,
                note = ?,
-               content_updated_at = ?
+               content_updated_at = ?,
+               deleted_at = CASE WHEN ? = 1 THEN ? ELSE deleted_at END
            WHERE id = ?`
         ).run(
           rs.externalId,
@@ -649,21 +994,58 @@ export function mergeBackupIntoDb(
           rs.contentHash,
           rs.searchNorm,
           rs.note,
-          remoteContentTime,
+          effectiveUpdatedAt,
+          applyDeletedState ? 1 : 0,
+          rs.deletedAt ?? null,
           localId
         );
         replacePhrasesForSentence(db, localId, rs.lang, rs.phrases ?? [], vocabIdMap);
         result.sentencesUpdated++;
-      }
-
-      // Soft-delete merge: không hồi sinh câu đã xóa nếu `deleted_at >= content_updated_at` của bên kia
-      if (rs.deletedAt && !matchedLocal.deleted_at) {
-        if (compareIso(rs.deletedAt, localContentTime) >= 0) {
-          db.prepare('UPDATE sentences SET deleted_at = ? WHERE id = ?').run(
-            rs.deletedAt,
-            localId
-          );
+        if (applyDeletedState && rs.deletedAt && !matchedLocal.deleted_at) {
           result.sentencesSoftDeleted++;
+        }
+      };
+
+      if (resolutionChoice === 'keep_local') {
+        // Người dùng chọn giữ bản trên máy: nâng timestamp mới nhất để thắng khi push lên Drive
+        db.prepare(
+          `UPDATE sentences
+           SET content_updated_at = ?,
+               deleted_at = CASE WHEN deleted_at IS NOT NULL THEN ? ELSE NULL END
+           WHERE id = ?`
+        ).run(nowIso, nowIso, localId);
+      } else if (resolutionChoice === 'use_remote') {
+        // Người dùng chọn lấy bản trên Drive (bao gồm cả trạng thái xóa hoặc khôi phục nếu đang bị xóa ở Local)
+        const nextTs =
+          compareIso(remoteContentTime, nowIso) > 0 ? remoteContentTime : nowIso;
+        applyRemoteContent(nextTs, true);
+        syncedBaselineIds.push(localId);
+      } else if (classified.status === 'FAST_FORWARD_PULL_UPDATE') {
+        applyRemoteContent(remoteContentTime, true);
+        syncedBaselineIds.push(localId);
+      } else if (classified.status === 'FAST_FORWARD_PULL_DELETE') {
+        applyRemoteContent(remoteContentTime, true);
+        syncedBaselineIds.push(localId);
+      } else if (
+        classified.status === 'FAST_FORWARD_PUSH_UPDATE' ||
+        classified.status === 'FAST_FORWARD_PUSH_DELETE'
+      ) {
+        // Chỉ Local thay đổi so với lần sync trước -> giữ nguyên Local để đẩy lên Drive
+      } else if (classified.status === 'UNCHANGED') {
+        syncedBaselineIds.push(localId);
+      } else {
+        // Fallback LWW (khi gọi merge thủ công từ Import JSON Backup mà không truyền resolutions)
+        if (compareIso(remoteContentTime, localContentTime) > 0) {
+          applyRemoteContent(remoteContentTime, false);
+        }
+        if (rs.deletedAt && !matchedLocal.deleted_at) {
+          if (compareIso(rs.deletedAt, localContentTime) >= 0) {
+            db.prepare('UPDATE sentences SET deleted_at = ? WHERE id = ?').run(
+              rs.deletedAt,
+              localId
+            );
+            result.sentencesSoftDeleted++;
+          }
         }
       }
     }
@@ -747,6 +1129,10 @@ export function mergeBackupIntoDb(
     // 5. Đồng bộ lại next_review_at = MIN cho các cặp Hỏi-Đáp bị ảnh hưởng
     for (const pairGroupId of affectedPairGroups) {
       syncPairNextReviewAt(db, pairGroupId);
+    }
+
+    if (options.updateSyncedBaseline && syncedBaselineIds.length > 0) {
+      snapshotSyncedHashes(db, syncedBaselineIds);
     }
 
     return result;

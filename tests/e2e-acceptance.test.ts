@@ -281,12 +281,37 @@ describe('Phase 6: Comprehensive End-to-End Acceptance Checklist', () => {
       '\nFR-0003,fr,STANDALONE,"Bạn làm gì [ở trường] vào buổi sáng?","Qu\'est-ce que tu fais [à l\'école] le matin ?","ở trường = à l\'école",,,Câu mới 2\n';
     fs.writeFileSync(masterCsv, csv, 'utf8');
 
+    // Non-interactive syncImportFile protects edited FR-0001 by default (keeps local),
+    // while upgrading QUESTION_ONLY FR-0002 -> QA_PAIR and inserting EN-0003 & FR-0003
     const sync2 = syncImportFile(db, masterCsv);
     expect(sync2).toMatchObject({
       insertedCount: 3, // 1 answer for FR-0002 + EN-0003 + FR-0003
-      updatedCount: 2, // FR-0001 + FR-0002 Question
-      skippedCount: 3, // EN-0001 + EN-0002 (Q+A)
+      updatedCount: 1, // FR-0002 Question upgraded
+      skippedCount: 4, // FR-0001 (kept local) + EN-0001 + EN-0002 (Q+A)
+      keptLocalCount: 1,
     });
+
+    // Interactive choice `use_incoming` updates FR-0001 note while preserving 100% SRS Level 2!
+    const prevMaster = await (
+      await app.request('/api/import/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'master_file', langDefault: 'fr' }),
+      })
+    ).json();
+    const fr1Row = prevMaster.rows.find((r: any) => r.externalId === 'FR-0001');
+    expect(fr1Row.action).toBe('CONTENT_CONFLICT');
+    const applyFr1 = await (
+      await app.request('/api/import/commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rows: [fr1Row],
+          resolutions: { [fr1Row.rowNumber]: 'use_incoming' },
+        }),
+      })
+    ).json();
+    expect(applyFr1.updatedCount).toBe(1);
 
     const frAfter = await (
       await app.request('/api/sentences?lang=fr')
@@ -317,5 +342,78 @@ describe('Phase 6: Comprehensive End-to-End Acceptance Checklist', () => {
       },
     });
     expect(cliOut).toContain('[SYNC OK]');
+  });
+
+  it('releases SQLite DB cleanly on idle without killing Desktop Server and reopens seamlessly on next request', async () => {
+    const dir = createSandboxDir();
+    const dbPath = path.join(dir, 'learning.db');
+    let currentDb: ReturnType<typeof openDatabase> | null = null;
+    let openCount = 0;
+    let releaseCount = 0;
+    let shutdownTriggered = false;
+
+    const getLazyDb = () => {
+      if (!currentDb) {
+        currentDb = openDatabase(dbPath);
+        openCount += 1;
+      }
+      return currentDb;
+    };
+
+    const releaseLazyDb = () => {
+      if (currentDb) {
+        currentDb.close();
+        currentDb = null;
+        releaseCount += 1;
+      }
+    };
+
+    const app = createApp({
+      getDb: getLazyDb,
+      desktopMode: true,
+      idleDbReleaseMs: 120,
+      onIdleReleaseDb: releaseLazyDb,
+      onDesktopIdleShutdown: () => {
+        shutdownTriggered = true;
+        releaseLazyDb();
+      },
+    });
+
+    // 1. Register client and call a DB endpoint -> opens DB
+    const pingRes = await app.request('/api/system/heartbeat', {
+      method: 'POST',
+      body: JSON.stringify({ clientId: 'sleeping-tab-1', event: 'ping' }),
+    });
+    expect(pingRes.status).toBe(200);
+
+    const stats1 = await app.request('/api/stats');
+    expect(stats1.status).toBe(200);
+    expect(openCount).toBe(1);
+
+    // 2. Wait longer than idleDbReleaseMs (simulating idle / sleeping tab) -> DB closes cleanly for OneDrive, server stays alive
+    await new Promise((r) => setTimeout(r, 220));
+    expect(releaseCount).toBe(1);
+    expect(shutdownTriggered).toBe(false);
+    expect(fs.readdirSync(dir)).toEqual(['learning.db']);
+
+    // 3. User returns and clicks study/retry -> DB reopens seamlessly!
+    const stats2 = await app.request('/api/stats');
+    expect(stats2.status).toBe(200);
+    expect(openCount).toBe(2);
+    expect(shutdownTriggered).toBe(false);
+
+    // 4. If closing event arrives but a real API request comes in within 3s grace window -> shutdown is cancelled!
+    await app.request('/api/system/heartbeat', {
+      method: 'POST',
+      body: JSON.stringify({ clientId: 'sleeping-tab-1', event: 'closing' }),
+    });
+    await new Promise((r) => setTimeout(r, 100));
+    const stats3 = await app.request('/api/stats');
+    expect(stats3.status).toBe(200);
+
+    // Wait past idle DB release so sandbox cleans up cleanly
+    await new Promise((r) => setTimeout(r, 220));
+    expect(shutdownTriggered).toBe(false);
+    releaseLazyDb();
   });
 });

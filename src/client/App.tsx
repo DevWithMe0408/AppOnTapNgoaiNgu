@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
+  AlertTriangle,
   BookOpenCheck,
   Cloud,
   CloudOff,
@@ -11,9 +12,12 @@ import {
 } from 'lucide-react';
 import type {
   AppSettingsDTO,
+  ImportPreviewResponseDTO,
   Language,
   LanguageStatsDTO,
   SentenceFilterMode,
+  SyncConflictChoice,
+  SyncPreviewDTO,
   TodayProgressDTO,
 } from '../shared/types';
 import { api, startDesktopHeartbeat } from './lib/api';
@@ -25,10 +29,11 @@ import { LanguageSelector } from './components/LanguageSelector';
 import { SentenceManagerView } from './components/SentenceManagerView';
 import { SettingsView } from './components/SettingsView';
 import { StudySession } from './components/StudySession';
+import { SyncConflictModal } from './components/SyncConflictModal';
 
 export type ActiveTab = 'home' | 'study' | 'manager' | 'import' | 'settings';
 
-type HeaderSyncBadge = 'synced' | 'syncing' | 'offline';
+type HeaderSyncBadge = 'synced' | 'syncing' | 'offline' | 'conflict';
 
 export const App: React.FC = () => {
   const [activeLang, setActiveLang] = useState<Language>('en');
@@ -47,6 +52,14 @@ export const App: React.FC = () => {
   );
   const [syncBadge, setSyncBadge] = useState<HeaderSyncBadge>('synced');
   const [syncingNow, setSyncingNow] = useState(false);
+  const [previewingSync, setPreviewingSync] = useState(false);
+  const [resolvingSync, setResolvingSync] = useState(false);
+  const [syncPreviewModal, setSyncPreviewModal] =
+    useState<SyncPreviewDTO | null>(null);
+  const [pendingSyncConflictPreview, setPendingSyncConflictPreview] =
+    useState<SyncPreviewDTO | null>(null);
+  const [pendingImportPreview, setPendingImportPreview] =
+    useState<ImportPreviewResponseDTO | null>(null);
   const [cloudUpdateBanner, setCloudUpdateBanner] = useState(false);
   const [refreshQueueSignal, setRefreshQueueSignal] = useState(0);
   const [pullDistance, setPullDistance] = useState(0);
@@ -87,19 +100,49 @@ export const App: React.FC = () => {
     }
   }, [refreshSettings]);
 
+  const handlePreviewSyncNow = useCallback(async () => {
+    setPreviewingSync(true);
+    try {
+      const preview = await api.previewSync();
+      setSyncPreviewModal(preview);
+      if (preview.conflicts.length > 0) {
+        setPendingSyncConflictPreview(preview);
+        setSyncBadge('conflict');
+      }
+    } catch {
+      // toast đã được api hiển thị
+    } finally {
+      setPreviewingSync(false);
+    }
+  }, []);
+
   const handleManualSyncNow = useCallback(async () => {
     setSyncingNow(true);
     setSyncBadge('syncing');
     try {
       const res = await api.pushSync();
+      if (res.needsResolution && res.preview) {
+        setPendingSyncConflictPreview(res.preview);
+        setSyncPreviewModal(res.preview);
+        setSyncBadge('conflict');
+        toast.warning(
+          `Phát hiện ${res.preview.conflicts.length} xung đột đồng bộ cần bạn chọn`,
+          {
+            description:
+              'Vui lòng chọn giữ bản trên máy hoặc bản trên Cloud trước khi đẩy lên Drive.',
+          }
+        );
+        return;
+      }
       setSettings(res.settings);
+      setPendingSyncConflictPreview(null);
       setSyncBadge('synced');
       setCloudUpdateBanner(false);
       await refreshStats();
-      toast.success('Đồng bộ thư mục Sync hoàn tất!', {
+      toast.success('Đồng bộ Cloud hoàn tất!', {
         description: res.pulledBeforePush
-          ? `Đã gộp bản mới từ Cloud rồi đẩy revision #${res.remoteMeta.revision}`
-          : `Đã đẩy bản mới (revision #${res.remoteMeta.revision})`,
+          ? `Đã gộp bản mới từ Cloud rồi đẩy revision #${res.remoteMeta?.revision ?? ''}`
+          : `Đã đẩy bản mới (revision #${res.remoteMeta?.revision ?? ''})`,
       });
     } catch {
       setSyncBadge('offline');
@@ -108,19 +151,66 @@ export const App: React.FC = () => {
     }
   }, [refreshStats]);
 
+  const handleConfirmSyncResolve = useCallback(
+    async (resolutions: Record<string, SyncConflictChoice>) => {
+      if (!syncPreviewModal) return;
+      setResolvingSync(true);
+      setSyncBadge('syncing');
+      try {
+        const res = await api.resolveAndSync({
+          expectedRevision: syncPreviewModal.remoteRevision,
+          resolutions,
+          pushAfterMerge: true,
+        });
+        setSettings(res.settings);
+        setTodayProgress(res.todayProgress);
+        setTtsRate(res.settings.ttsRate);
+        setSyncPreviewModal(null);
+        setPendingSyncConflictPreview(null);
+        setSyncBadge('synced');
+        setCloudUpdateBanner(false);
+        setRefreshQueueSignal((v) => v + 1);
+        await refreshStats();
+        toast.success('Đã giải quyết xung đột & đồng bộ lên Cloud!', {
+          description: res.remoteMeta
+            ? `Bản mới nhất trên Cloud: revision #${res.remoteMeta.revision}`
+            : undefined,
+        });
+      } catch {
+        setSyncBadge(
+          pendingSyncConflictPreview ? 'conflict' : 'offline'
+        );
+      } finally {
+        setResolvingSync(false);
+      }
+    },
+    [syncPreviewModal, pendingSyncConflictPreview, refreshStats]
+  );
+
   useEffect(() => {
     refreshStats();
     refreshSettings(true);
     const stopHeartbeat = startDesktopHeartbeat();
-    return () => stopHeartbeat();
+    const handleFocusRecover = () => {
+      if (document.visibilityState === 'visible' && !settingsRef.current) {
+        refreshStats();
+        refreshSettings(true);
+      }
+    };
+    window.addEventListener('focus', handleFocusRecover);
+    document.addEventListener('visibilitychange', handleFocusRecover);
+    return () => {
+      stopHeartbeat();
+      window.removeEventListener('focus', handleFocusRecover);
+      document.removeEventListener('visibilitychange', handleFocusRecover);
+    };
   }, [refreshStats, refreshSettings]);
 
   // Đồng bộ ngầm (Background Sync) không chặn người dùng vào học ngay
   useEffect(() => {
     const isSyncConfigured =
       settings?.autoSyncEnabled &&
-      ((settings.syncProvider === 'google_drive_appdata' &&
-        Boolean(settings.googleAccountEmail)) ||
+      (settings.syncProvider === 'google_drive_appdata' ||
         Boolean(settings.syncFolderPath));
     if (!isSyncConfigured) {
       return;
@@ -132,6 +222,7 @@ export const App: React.FC = () => {
       try {
         const status = await api.getSyncStatus({ silentErrorToast: true });
         if (cancelled) return;
+        if (!status.configured) return;
         if (!status.reachable) {
           setSyncBadge('offline');
           return;
@@ -139,10 +230,17 @@ export const App: React.FC = () => {
         if (status.hasRemoteUpdate) {
           setSyncBadge('syncing');
           const pulled = await api.pullSync({ silentErrorToast: true });
-          if (!cancelled && pulled.pulled) {
+          if (cancelled) return;
+          if (pulled.needsResolution && pulled.preview) {
+            setPendingSyncConflictPreview(pulled.preview);
+            setSyncBadge('conflict');
+            return;
+          }
+          if (pulled.pulled) {
             setSettings(pulled.settings);
             setTodayProgress(pulled.todayProgress);
             setTtsRate(pulled.settings.ttsRate);
+            setPendingSyncConflictPreview(null);
             const nextStats = await api.getStats().catch(() => null);
             if (!cancelled && nextStats) setStats(nextStats);
             setCloudUpdateBanner(true);
@@ -163,10 +261,15 @@ export const App: React.FC = () => {
       try {
         setSyncBadge('syncing');
         const pushed = await api.pushSync({ silentErrorToast: true });
-        if (!cancelled) {
-          setSettings(pushed.settings);
-          setSyncBadge('synced');
+        if (cancelled) return;
+        if (pushed.needsResolution && pushed.preview) {
+          setPendingSyncConflictPreview(pushed.preview);
+          setSyncBadge('conflict');
+          return;
         }
+        setSettings(pushed.settings);
+        setPendingSyncConflictPreview(null);
+        setSyncBadge('synced');
       } catch {
         if (!cancelled) setSyncBadge('offline');
       }
@@ -239,23 +342,34 @@ export const App: React.FC = () => {
     setSyncingMaster(true);
     setLastSyncMessage(null);
     try {
-      const res = await api.syncMasterFile();
-      const summary = `Đồng bộ File Master (${res.totalRows} dòng): +${res.insertedCount} thẻ mới | 🔄 ${res.updatedCount} cập nhật (giữ SRS) | ⏭️ ${res.skippedCount} không đổi.`;
-      setLastSyncMessage(`✅ ${summary}`);
+      const pre = await api.previewImport({
+        langDefault: activeLang,
+        source: 'master_file',
+      });
 
-      if ((res.errorCount ?? 0) > 0) {
+      if (pre.conflictCount > 0 || pre.errorCount > 0) {
+        setPendingImportPreview(pre);
+        setActiveTab('import');
         toast.warning(
-          `Đồng bộ xong nhưng có ${res.errorCount} dòng lỗi bị bỏ qua`,
+          `File Master có ${pre.conflictCount} dòng trùng/khác biệt cần chọn`,
           {
-            description: (res.errorDetails ?? []).slice(0, 3).join('\n'),
-            hint: 'Mở file imports/master-data.csv kiểm tra lại cú pháp các dòng báo lỗi trên.',
+            description:
+              'Đã chuyển sang màn hình Import để bạn chọn giữ bản trên máy, lấy từ file hay giữ cả 2.',
           }
         );
-      } else {
-        toast.success('Đồng bộ File Master hoàn tất!', {
-          description: `+${res.insertedCount} thẻ mới · 🔄 ${res.updatedCount} cập nhật · ⏭️ ${res.skippedCount} bỏ qua`,
-        });
+        return;
       }
+
+      const validRows = pre.rows.filter((r) => r.action !== 'ERROR');
+      const res = await api.commitImport({
+        rows: validRows,
+        langDefault: activeLang,
+      });
+      const summary = `Đồng bộ File Master (${pre.rows.length} dòng): +${res.insertedCount} thẻ mới | ⏭️ ${res.skippedCount} không đổi.`;
+      setLastSyncMessage(`✅ ${summary}`);
+      toast.success('Đồng bộ File Master hoàn tất!', {
+        description: `+${res.insertedCount} thẻ mới · ⏭️ ${res.skippedCount} bỏ qua`,
+      });
       await refreshStats();
     } catch (err) {
       setLastSyncMessage(
@@ -283,10 +397,20 @@ export const App: React.FC = () => {
           const pulled = await api
             .pullSync({ silentErrorToast: true })
             .catch(() => null);
-          if (pulled?.pulled) {
+          if (pulled?.needsResolution && pulled.preview) {
+            setPendingSyncConflictPreview(pulled.preview);
+            setSyncBadge('conflict');
+            toast.warning(
+              `Có ${pulled.preview.conflicts.length} xung đột đồng bộ cần bạn chọn`,
+              {
+                description: 'Bấm vào nút cảnh báo xung đột trên thanh tiêu đề để xử lý.',
+              }
+            );
+          } else if (pulled?.pulled) {
             setSettings(pulled.settings);
             setTodayProgress(pulled.todayProgress);
             setTtsRate(pulled.settings.ttsRate);
+            setPendingSyncConflictPreview(null);
             const nextStats = await api.getStats().catch(() => null);
             if (nextStats) setStats(nextStats);
             setCloudUpdateBanner(true);
@@ -463,34 +587,49 @@ export const App: React.FC = () => {
               <span className="hidden md:inline">Cài đặt</span>
             </button>
 
-            {settings?.autoSyncEnabled && (
-              <span
-                className={`hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-semibold border ml-1 ${
-                  syncBadge === 'syncing'
-                    ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
-                    : syncBadge === 'offline'
-                      ? 'bg-amber-50 border-amber-200 text-amber-800'
-                      : 'bg-emerald-50 border-emerald-200 text-emerald-700'
-                }`}
-                title="Trạng thái đồng bộ thư mục Sync"
+            {pendingSyncConflictPreview &&
+            pendingSyncConflictPreview.conflicts.length > 0 ? (
+              <button
+                type="button"
+                onClick={() => setSyncPreviewModal(pendingSyncConflictPreview)}
+                className="inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-bold border ml-1 bg-amber-100 border-amber-400 text-amber-950 hover:bg-amber-200 transition cursor-pointer"
+                title="Bấm để chọn giữ bản trên máy hay bản trên Cloud"
               >
-                {syncBadge === 'syncing' ? (
-                  <>
-                    <RefreshCw className="w-3 h-3 animate-spin" />
-                    <span>Đang đồng bộ...</span>
-                  </>
-                ) : syncBadge === 'offline' ? (
-                  <>
-                    <CloudOff className="w-3 h-3" />
-                    <span>Offline — dùng bản trên máy</span>
-                  </>
-                ) : (
-                  <>
-                    <Cloud className="w-3 h-3" />
-                    <span>Đã đồng bộ</span>
-                  </>
-                )}
-              </span>
+                <AlertTriangle className="w-3 h-3 text-amber-700" />
+                <span>
+                  {pendingSyncConflictPreview.conflicts.length} xung đột
+                </span>
+              </button>
+            ) : (
+              settings?.autoSyncEnabled && (
+                <span
+                  className={`hidden sm:inline-flex items-center gap-1 px-2 py-1 rounded-lg text-[10px] font-semibold border ml-1 ${
+                    syncBadge === 'syncing'
+                      ? 'bg-indigo-50 border-indigo-200 text-indigo-700'
+                      : syncBadge === 'offline'
+                        ? 'bg-amber-50 border-amber-200 text-amber-800'
+                        : 'bg-emerald-50 border-emerald-200 text-emerald-700'
+                  }`}
+                  title="Trạng thái đồng bộ Cloud / Sync"
+                >
+                  {syncBadge === 'syncing' ? (
+                    <>
+                      <RefreshCw className="w-3 h-3 animate-spin" />
+                      <span>Đang đồng bộ...</span>
+                    </>
+                  ) : syncBadge === 'offline' ? (
+                    <>
+                      <CloudOff className="w-3 h-3" />
+                      <span>Offline — dùng bản trên máy</span>
+                    </>
+                  ) : (
+                    <>
+                      <Cloud className="w-3 h-3" />
+                      <span>Đã đồng bộ</span>
+                    </>
+                  )}
+                </span>
+              )
             )}
           </nav>
         </div>
@@ -597,6 +736,8 @@ export const App: React.FC = () => {
         {activeTab === 'import' && (
           <ImportView
             defaultLang={activeLang}
+            initialPreview={pendingImportPreview}
+            onConsumeInitialPreview={() => setPendingImportPreview(null)}
             onImportCommitted={refreshStats}
           />
         )}
@@ -611,10 +752,22 @@ export const App: React.FC = () => {
             }}
             onDataChanged={refreshStats}
             onManualSyncNow={handleManualSyncNow}
+            onPreviewSyncNow={handlePreviewSyncNow}
             syncingNow={syncingNow}
+            previewingSync={previewingSync}
           />
         )}
       </main>
+
+      {syncPreviewModal && (
+        <SyncConflictModal
+          preview={syncPreviewModal}
+          resolving={resolvingSync}
+          onClose={() => setSyncPreviewModal(null)}
+          onRefreshPreview={handlePreviewSyncNow}
+          onConfirmResolve={handleConfirmSyncResolve}
+        />
+      )}
     </div>
   );
 };

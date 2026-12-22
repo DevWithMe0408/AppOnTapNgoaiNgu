@@ -23,7 +23,8 @@ import {
   insertRequeuedCards,
   resolveCardStudyStage,
 } from '../../shared/study-stage';
-import { api } from '../lib/api';
+import { api, ApiRequestError, pingDesktopServer } from '../lib/api';
+import { toast } from '../lib/toast';
 import { GreenCompletionBox } from './GreenCompletionBox';
 import { MaskedWordGrid } from './MaskedWordGrid';
 import { QuickEditModal, type QuickModalMode } from './QuickEditModal';
@@ -50,6 +51,8 @@ export const StudySession: React.FC<StudySessionProps> = ({
   const [currentIndex, setCurrentIndex] = useState(0);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [isConnectionError, setIsConnectionError] = useState(false);
+  const [retrying, setRetrying] = useState(false);
 
   const [typedText, setTypedText] = useState('');
   const [revealedIndices, setRevealedIndices] = useState<Set<number>>(
@@ -75,6 +78,7 @@ export const StudySession: React.FC<StudySessionProps> = ({
   const loadQueue = useCallback(async () => {
     setLoading(true);
     setError(null);
+    setIsConnectionError(false);
     try {
       const res = await api.getStudyQueue(lang);
       initialNewCardIdsRef.current = new Set(
@@ -88,6 +92,9 @@ export const StudySession: React.FC<StudySessionProps> = ({
       pairFirstAttemptRef.current.clear();
       cardStartTimeRef.current = Date.now();
     } catch (err) {
+      setIsConnectionError(
+        err instanceof ApiRequestError && err.isConnectionError
+      );
       setError(
         err instanceof Error ? err.message : 'Không thể tải hàng đợi ôn tập.'
       );
@@ -99,6 +106,70 @@ export const StudySession: React.FC<StudySessionProps> = ({
   useEffect(() => {
     loadQueue();
   }, [loadQueue, refreshQueueSignal]);
+
+  const handleRetry = useCallback(async () => {
+    if (retrying) return;
+    setRetrying(true);
+    try {
+      const alive = (await pingDesktopServer()) || (await api.checkHealth());
+      if (alive) {
+        toast.clearAll();
+      }
+      await loadQueue();
+      if (alive) {
+        onStatsChanged();
+      }
+    } finally {
+      setRetrying(false);
+    }
+  }, [retrying, loadQueue, onStatsChanged]);
+
+  // Nếu đang mất kết nối Local Server, tự động kiểm tra lại ngầm mỗi 4 giây hoặc khi quay lại cửa sổ để tự kết nối lại ngay khi Server bật
+  useEffect(() => {
+    if (!error || !isConnectionError) return;
+    let cancelled = false;
+    let checking = false;
+
+    const tryAutoReconnect = async () => {
+      if (cancelled || checking) return;
+      checking = true;
+      try {
+        const alive = await api.checkHealth();
+        if (!alive || cancelled) return;
+        await pingDesktopServer();
+        toast.clearAll();
+        await loadQueue();
+        if (!cancelled) {
+          onStatsChanged();
+          toast.success('Đã kết nối lại Local Server!');
+        }
+      } finally {
+        checking = false;
+      }
+    };
+
+    const intervalId = window.setInterval(() => {
+      void tryAutoReconnect();
+    }, 4000);
+
+    const handleWake = () => {
+      if (document.visibilityState === 'visible') {
+        void tryAutoReconnect();
+      }
+    };
+
+    window.addEventListener('focus', handleWake);
+    window.addEventListener('online', handleWake);
+    document.addEventListener('visibilitychange', handleWake);
+
+    return () => {
+      cancelled = true;
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleWake);
+      window.removeEventListener('online', handleWake);
+      document.removeEventListener('visibilitychange', handleWake);
+    };
+  }, [error, isConnectionError, loadQueue, onStatsChanged]);
 
   const currentCard = queue[currentIndex] ?? null;
 
@@ -256,6 +327,9 @@ export const StudySession: React.FC<StudySessionProps> = ({
       resetCardInteraction();
       onStatsChanged();
     } catch (err) {
+      setIsConnectionError(
+        err instanceof ApiRequestError && err.isConnectionError
+      );
       setError(
         err instanceof Error ? err.message : 'Lỗi khi lưu kết quả ôn tập.'
       );
@@ -278,15 +352,26 @@ export const StudySession: React.FC<StudySessionProps> = ({
   if (error) {
     return (
       <div className="max-w-2xl mx-auto px-4 py-12 text-center space-y-4">
-        <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-rose-800 text-sm">
-          {error}
+        <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-rose-800 text-sm space-y-1.5">
+          <div className="font-semibold">{error}</div>
+          {isConnectionError && (
+            <p className="text-xs text-rose-700">
+              Ứng dụng đang tự động chờ kết nối lại. Bạn có thể bấm{' '}
+              <strong>Thử lại</strong>, hoặc chạy lại{' '}
+              <code>AppOnTapNgoaiNgu.exe</code> /{' '}
+              <code>Start-App-Silent.vbs</code> — màn hình này sẽ tự khôi phục
+              ngay khi Server sẵn sàng.
+            </p>
+          )}
         </div>
         <button
           type="button"
-          onClick={loadQueue}
-          className="px-4 py-2 rounded-xl bg-indigo-600 text-white text-sm font-semibold cursor-pointer"
+          onClick={handleRetry}
+          disabled={retrying}
+          className="inline-flex items-center gap-2 px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 disabled:opacity-60 text-white text-sm font-semibold transition cursor-pointer"
         >
-          Thử lại
+          <RefreshCw className={`w-4 h-4 ${retrying ? 'animate-spin' : ''}`} />
+          {retrying ? 'Đang kết nối lại...' : 'Thử lại'}
         </button>
       </div>
     );

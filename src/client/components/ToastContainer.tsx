@@ -75,7 +75,7 @@ const SingleToastCard: React.FC<{ item: ToastItem }> = ({ item }) => {
       dismissToast(item.id);
     }, item.durationMs);
     return () => window.clearTimeout(timer);
-  }, [item.id, item.durationMs, paused]);
+  }, [item.id, item.createdAt, item.durationMs, paused]);
 
   return (
     <div

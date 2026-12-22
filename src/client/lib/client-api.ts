@@ -1,6 +1,7 @@
 import type {
   ImportCommitResultDTO,
   ImportPreviewResponseDTO,
+  ImportResolutionChoice,
   ImportRowInputDTO,
   Language,
   LanguageStatsDTO,
@@ -12,8 +13,11 @@ import type {
   SyncBackupPayload,
   SyncMergeResultDTO,
   SyncMeta,
+  SyncPreviewDTO,
   SyncPullResponseDTO,
   SyncPushResponseDTO,
+  SyncResolveRequestDTO,
+  SyncResolveResponseDTO,
   SyncStatusDTO,
   UpdateSettingsRequestDTO,
 } from '../../shared/types';
@@ -41,8 +45,10 @@ import {
   updateSettings,
 } from '../../server/repositories/settings.repo';
 import {
+  analyzeSyncDiff,
   buildBackupPayload,
   mergeBackupIntoDb,
+  snapshotSyncedHashes,
   SYNC_SCHEMA_VERSION,
   validateBackupPayload,
 } from '../../server/services/sync-merge';
@@ -291,6 +297,7 @@ export const androidClientApi = {
     rows?: ImportRowInputDTO[];
     rawContent?: string;
     langDefault?: Language;
+    resolutions?: Record<number, ImportResolutionChoice>;
   }): Promise<ImportCommitResultDTO> {
     throw new Error(
       'Trên Android, hãy dùng Đồng bộ Google Drive AppData hoặc Nhập file Backup .json.'
@@ -353,7 +360,8 @@ export const androidClientApi = {
 
   async getSyncStatus(): Promise<SyncStatusDTO> {
     const { settings } = await this.getSettings();
-    const hasToken = Boolean(getStoredAndroidGoogleToken()?.accessToken);
+    const storedToken = getStoredAndroidGoogleToken();
+    const hasToken = Boolean(storedToken?.accessToken || storedToken?.refreshToken);
 
     if (settings.syncProvider !== 'google_drive_appdata' || !hasToken) {
       return {
@@ -410,6 +418,17 @@ export const androidClientApi = {
     }
   },
 
+  async previewSync(): Promise<SyncPreviewDTO> {
+    const adapter = getDriveAdapter();
+    const [remoteMeta, remoteData] = await Promise.all([
+      adapter.readMeta(),
+      adapter.readData(),
+    ]);
+    return getAndroidEngine().runQuery((db) =>
+      analyzeSyncDiff(db, remoteData, remoteMeta)
+    );
+  },
+
   async pullSync(): Promise<SyncPullResponseDTO> {
     const adapter = getDriveAdapter();
     const [remoteMeta, remoteData] = await Promise.all([
@@ -421,6 +440,24 @@ export const androidClientApi = {
       const { settings, todayProgress } = await this.getSettings();
       return {
         pulled: false,
+        needsResolution: false,
+        preview: null,
+        remoteMeta,
+        mergeResult: null,
+        settings,
+        todayProgress,
+      };
+    }
+
+    const preview = await getAndroidEngine().runQuery((db) =>
+      analyzeSyncDiff(db, remoteData, remoteMeta)
+    );
+    if (preview.conflicts.length > 0) {
+      const { settings, todayProgress } = await this.getSettings();
+      return {
+        pulled: false,
+        needsResolution: true,
+        preview,
         remoteMeta,
         mergeResult: null,
         settings,
@@ -430,20 +467,33 @@ export const androidClientApi = {
 
     return getAndroidEngine().runMutation((db) => {
       const currentSettings = getSettings(db);
-      const mergeResult = mergeBackupIntoDb(db, remoteData, { mode: 'merge' });
+      const mergeResult = mergeBackupIntoDb(db, remoteData, {
+        mode: 'merge',
+        updateSyncedBaseline: true,
+      });
       const nowIso = new Date().toISOString();
       if (remoteMeta) {
+        const noLocalPending =
+          !currentSettings.hasPendingChanges &&
+          preview.outgoingNewCount === 0 &&
+          preview.autoPushUpdateCount === 0 &&
+          preview.autoPushDeleteCount === 0;
+        if (noLocalPending) {
+          snapshotSyncedHashes(db);
+        }
         markSynced(
           db,
           Math.max(currentSettings.lastSyncedRevision, remoteMeta.revision),
           nowIso,
-          !currentSettings.hasPendingChanges
+          noLocalPending
         );
       }
       const settings = getSettings(db);
       const todayProgress = getTodayProgress(db, settings);
       return {
         pulled: true,
+        needsResolution: false,
+        preview,
         remoteMeta,
         mergeResult,
         settings,
@@ -468,8 +518,25 @@ export const androidClientApi = {
       if (existingRemoteMeta.revision > currentSettings.lastSyncedRevision) {
         const remoteData = await adapter.readData();
         if (remoteData) {
+          const preview = await getAndroidEngine().runQuery((db) =>
+            analyzeSyncDiff(db, remoteData, existingRemoteMeta)
+          );
+          if (preview.conflicts.length > 0) {
+            return {
+              pushed: false,
+              pulledBeforePush: false,
+              needsResolution: true,
+              preview,
+              remoteMeta: existingRemoteMeta,
+              mergeResult: null,
+              settings: currentSettings,
+            };
+          }
           mergeResult = await getAndroidEngine().runMutation((db) =>
-            mergeBackupIntoDb(db, remoteData, { mode: 'merge' })
+            mergeBackupIntoDb(db, remoteData, {
+              mode: 'merge',
+              updateSyncedBaseline: true,
+            })
           );
           pulledBeforePush = true;
         }
@@ -499,6 +566,7 @@ export const androidClientApi = {
 
     await adapter.write(newMeta, payload);
     const updatedSettings = await getAndroidEngine().runMutation((db) => {
+      snapshotSyncedHashes(db);
       markSynced(db, nextRevision, nowIso, true);
       return getSettings(db);
     });
@@ -506,9 +574,106 @@ export const androidClientApi = {
     return {
       pushed: true,
       pulledBeforePush,
+      needsResolution: false,
+      preview: null,
       remoteMeta: newMeta,
       mergeResult,
       settings: updatedSettings,
+    };
+  },
+
+  async resolveAndSync(
+    payload: SyncResolveRequestDTO
+  ): Promise<SyncResolveResponseDTO> {
+    const adapter = getDriveAdapter();
+    const currentRemoteMeta = await adapter.readMeta();
+    const currentRev = currentRemoteMeta?.revision ?? null;
+
+    if (currentRev !== payload.expectedRevision) {
+      throw new Error(
+        'Dữ liệu trên Cloud vừa được thiết bị khác cập nhật mới hơn trong lúc bạn chọn. Vui lòng tải lại danh sách thay đổi trước khi xác nhận.'
+      );
+    }
+
+    const remoteData = currentRemoteMeta ? await adapter.readData() : null;
+    const now = new Date();
+    const nowIso = now.toISOString();
+
+    const mergeResult: SyncMergeResultDTO = remoteData
+      ? await getAndroidEngine().runMutation((db) =>
+          mergeBackupIntoDb(
+            db,
+            remoteData,
+            {
+              mode: 'merge',
+              resolutions: payload.resolutions ?? {},
+              updateSyncedBaseline: true,
+            },
+            now
+          )
+        )
+      : {
+          mode: 'merge',
+          settingsFieldsUpdated: 0,
+          vocabInserted: 0,
+          sentencesInserted: 0,
+          sentencesUpdated: 0,
+          sentencesSoftDeleted: 0,
+          reviewLogsInserted: 0,
+          srsReplayedCount: 0,
+        };
+
+    const pushAfterMerge = payload.pushAfterMerge !== false;
+    let finalMeta: SyncMeta | null = currentRemoteMeta;
+
+    if (pushAfterMerge) {
+      const latestSettings = await getAndroidEngine().runQuery((db) =>
+        getSettings(db)
+      );
+      const baseRevision = Math.max(
+        latestSettings.lastSyncedRevision,
+        currentRemoteMeta?.revision ?? 0
+      );
+      const nextRevision = baseRevision + 1;
+      const backupPayload = await getAndroidEngine().runQuery((db) =>
+        buildBackupPayload(db, now)
+      );
+      const contentHash = await computeSyncContentHashWeb(backupPayload);
+      const newMeta: SyncMeta = {
+        schemaVersion: SYNC_SCHEMA_VERSION,
+        profileId: latestSettings.profileId,
+        revision: nextRevision,
+        updatedAt: nowIso,
+        deviceId: latestSettings.deviceId,
+        deviceName: latestSettings.deviceName,
+        contentHash,
+      };
+      await adapter.write(newMeta, backupPayload);
+      await getAndroidEngine().runMutation((db) => {
+        snapshotSyncedHashes(db);
+        markSynced(db, nextRevision, nowIso, true);
+      });
+      finalMeta = newMeta;
+    } else if (currentRemoteMeta) {
+      await getAndroidEngine().runMutation((db) => {
+        const cur = getSettings(db);
+        markSynced(
+          db,
+          Math.max(cur.lastSyncedRevision, currentRemoteMeta.revision),
+          nowIso,
+          false
+        );
+      });
+    }
+
+    const { settings, todayProgress } = await this.getSettings();
+    return {
+      ok: true,
+      pushed: pushAfterMerge,
+      remoteMeta: finalMeta,
+      mergeResult,
+      settings,
+      todayProgress,
     };
   },
 

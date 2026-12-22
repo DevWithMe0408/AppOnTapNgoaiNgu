@@ -90,11 +90,22 @@ export function performDailyBackupIfNeeded(
 }
 
 let defaultDbInstance: DatabaseSync | null = null;
+let lastDailyBackupDate: string | null = null;
 
 export function getDefaultDb(): DatabaseSync {
   if (!defaultDbInstance) {
     defaultDbInstance = openDatabase(DEFAULT_DB_PATH);
-    performDailyBackupIfNeeded(defaultDbInstance, DEFAULT_DB_PATH, DEFAULT_BACKUP_DIR);
+    const todayStr = formatLocalDateYYYYMMDD(new Date());
+    if (lastDailyBackupDate !== todayStr) {
+      const backupPath = performDailyBackupIfNeeded(
+        defaultDbInstance,
+        DEFAULT_DB_PATH,
+        DEFAULT_BACKUP_DIR
+      );
+      if (backupPath) {
+        lastDailyBackupDate = todayStr;
+      }
+    }
   }
   return defaultDbInstance;
 }

@@ -6,6 +6,7 @@ on:
     branches:
       - main
       - feature-UiCardBadge-Android-v1
+      - Upgrade-NangCapTinhNangImport
     tags:
       - 'v*'
 

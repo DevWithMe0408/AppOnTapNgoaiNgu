@@ -46,7 +46,7 @@ export function writeStoredGoogleOAuthToken(
   tokenPath: string = getGoogleOAuthTokenPath()
 ): void {
   fs.mkdirSync(path.dirname(tokenPath), { recursive: true });
-  const tmpPath = `${tokenPath}.${process.pid}.tmp`;
+  const tmpPath = `${tokenPath}.${process.pid}.${crypto.randomBytes(3).toString('hex')}.tmp`;
   fs.writeFileSync(tmpPath, JSON.stringify(token, null, 2), {
     encoding: 'utf8',
     mode: 0o600,
@@ -84,6 +84,8 @@ function openUrlInDefaultBrowser(url: string): void {
   }
 }
 
+const inflightTokenRefresh = new Map<string, Promise<string>>();
+
 export async function refreshGoogleAccessToken(
   tokenPath: string = getGoogleOAuthTokenPath(),
   fetchImpl: typeof fetch = globalThis.fetch.bind(globalThis)
@@ -100,39 +102,53 @@ export async function refreshGoogleAccessToken(
     return stored.accessToken;
   }
 
-  const form = new URLSearchParams({
-    client_id: stored.clientId,
-    refresh_token: stored.refreshToken,
-    grant_type: 'refresh_token',
-  });
-  if (stored.clientSecret) {
-    form.set('client_secret', stored.clientSecret);
+  const existingPromise = inflightTokenRefresh.get(tokenPath);
+  if (existingPromise) {
+    return existingPromise;
   }
 
-  const res = await fetchImpl('https://oauth2.googleapis.com/token', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-    body: form.toString(),
-  });
-  if (!res.ok) {
-    const errText = await res.text().catch(() => '');
-    throw new Error(
-      `Không thể làm mới Google access_token (HTTP ${res.status}): ${errText.slice(0, 200)}`
-    );
+  const task = (async () => {
+    const form = new URLSearchParams({
+      client_id: stored.clientId,
+      refresh_token: stored.refreshToken,
+      grant_type: 'refresh_token',
+    });
+    if (stored.clientSecret) {
+      form.set('client_secret', stored.clientSecret);
+    }
+
+    const res = await fetchImpl('https://oauth2.googleapis.com/token', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: form.toString(),
+    });
+    if (!res.ok) {
+      const errText = await res.text().catch(() => '');
+      throw new Error(
+        `Không thể làm mới Google access_token (HTTP ${res.status}): ${errText.slice(0, 200)}`
+      );
+    }
+
+    const data = (await res.json()) as {
+      access_token: string;
+      expires_in?: number;
+    };
+
+    const nextToken: StoredGoogleOAuthToken = {
+      ...stored,
+      accessToken: data.access_token,
+      expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
+    };
+    writeStoredGoogleOAuthToken(nextToken, tokenPath);
+    return nextToken.accessToken;
+  })();
+
+  inflightTokenRefresh.set(tokenPath, task);
+  try {
+    return await task;
+  } finally {
+    inflightTokenRefresh.delete(tokenPath);
   }
-
-  const data = (await res.json()) as {
-    access_token: string;
-    expires_in?: number;
-  };
-
-  const nextToken: StoredGoogleOAuthToken = {
-    ...stored,
-    accessToken: data.access_token,
-    expiresAt: Date.now() + (data.expires_in ?? 3600) * 1000,
-  };
-  writeStoredGoogleOAuthToken(nextToken, tokenPath);
-  return nextToken.accessToken;
 }
 
 export interface DesktopOAuthConnectInput {

@@ -126,15 +126,43 @@ describe('Phase 3: Hono REST API & Anki-Style Upsert Importer', () => {
       '\nFR-0003,fr,STANDALONE,"Tôi [không đồng ý] với ý kiến đó.","Je [ne suis pas d\'accord] avec cette opinion.","đồng ý = être d\'accord",,,Câu mới nối thêm\n';
     fs.writeFileSync(tempMaster, csvContent, 'utf8');
 
-    // 6. Sync Master 3rd time
+    // 6. Sync Master 3rd time (non-interactive safe mode: does NOT auto-overwrite EN-0001 conflict,
+    //    only upgrades QUESTION_ONLY FR-0002 -> QA_PAIR and inserts new FR-0003)
     const sync3 = await (
       await app.request('/api/import/sync-master', { method: 'POST' })
     ).json();
     expect(sync3).toMatchObject({
       insertedCount: 2, // 1 answer for FR-0002 + 1 new FR-0003
-      updatedCount: 2, // EN-0001 + FR-0002 question upgraded
-      skippedCount: 3, // EN-0002 (Q+A = 2) + FR-0001 (1)
+      updatedCount: 1, // FR-0002 question upgraded
+      skippedCount: 4, // EN-0001 (kept local) + EN-0002 (Q+A = 2) + FR-0001 (1)
+      keptLocalCount: 1,
     });
+    expect(sync3.warningDetails?.length).toBe(1);
+
+    // 7. Interactive preview & explicit user choice `use_incoming` on EN-0001 updates note while preserving 100% SRS
+    const prevAfter = await (
+      await app.request('/api/import/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'master_file', langDefault: 'en' }),
+      })
+    ).json();
+    const en0001Preview = prevAfter.rows.find((r: any) => r.externalId === 'EN-0001');
+    expect(en0001Preview.action).toBe('CONTENT_CONFLICT');
+    expect(en0001Preview.defaultResolution).toBe('keep_local');
+    expect(en0001Preview.existingCard.memoryLevel).toBe(2);
+
+    const commitExplicit = await (
+      await app.request('/api/import/commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rows: [en0001Preview],
+          resolutions: { [en0001Preview.rowNumber]: 'use_incoming' },
+        }),
+      })
+    ).json();
+    expect(commitExplicit.updatedCount).toBe(1);
 
     // Verify SRS was 100% preserved on EN-0001 and FR-0002!
     const enList = await (
@@ -185,7 +213,8 @@ describe('Phase 3: Hono REST API & Anki-Style Upsert Importer', () => {
     expect(commit1.insertedCount).toBe(1);
 
     // Later paste with proper French accents and [à l'école] highlight -> matches same target_dedup_key!
-    const commit2 = await (
+    // Default keeps local safely; explicit `use_incoming` updates content preserving SRS.
+    const commit2KeepLocal = await (
       await app.request('/api/import/commit', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -196,8 +225,24 @@ describe('Phase 3: Hono REST API & Anki-Style Upsert Importer', () => {
         }),
       })
     ).json();
-    expect(commit2.insertedCount).toBe(0);
-    expect(commit2.updatedCount).toBe(1);
+    expect(commit2KeepLocal.insertedCount).toBe(0);
+    expect(commit2KeepLocal.updatedCount).toBe(0);
+    expect(commit2KeepLocal.keptLocalCount).toBe(1);
+
+    const commit2UseIncoming = await (
+      await app.request('/api/import/commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          langDefault: 'fr',
+          rawContent:
+            "Bạn làm gì [ở trường]? | Qu'est-ce que tu fais [à l'école] ?",
+          resolutions: { 1: 'use_incoming' },
+        }),
+      })
+    ).json();
+    expect(commit2UseIncoming.insertedCount).toBe(0);
+    expect(commit2UseIncoming.updatedCount).toBe(1);
 
     // Create unanswered question via POST /api/sentences, then attach answer via POST /api/sentences/:id/answer
     const createRes = await (
@@ -295,6 +340,138 @@ describe('Phase 3: Hono REST API & Anki-Style Upsert Importer', () => {
     expect(prevRes.rows[2].errorMessage).toContain("thiếu dấu đóng ngoặc ']'");
     expect(prevRes.rows[3].errorMessage).toContain('Lệch số thứ tự cụm');
     expect(prevRes.rows[4].errorMessage).toContain('không hợp lệ');
+
+    db.close();
+  });
+
+  it('handles Content-First dedup: ID_COLLISION, VI_SIMILAR, CONTENT_CONFLICT (keep_local/use_incoming/keep_both), QA_PAIR, and soft-deleted rows', async () => {
+    const db = openDatabase(':memory:');
+    const app = createApp({ getDb: () => db, desktopMode: false });
+
+    // Seed initial sentences: FR-0001, EN-0001, and a QA_PAIR EN-QA1
+    const seedCsv = [
+      'external_id,lang,type,vi_text,target_text,phrases,answer_vi_text,answer_target_text,note',
+      'FR-0001,fr,STANDALONE,"Xin chào.","Bonjour.",,,,Ghi chú gốc',
+      'EN-0001,en,STANDALONE,"Tôi mệt rồi.","I am tired.",,,,',
+      'EN-QA1,en,QA_PAIR,"Bạn khỏe không?","How are you?",,"Tôi khỏe.","I am fine.",',
+    ].join('\n');
+
+    const seedCommit = await (
+      await app.request('/api/import/commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rawContent: seedCsv, langDefault: 'en' }),
+      })
+    ).json();
+    expect(seedCommit.insertedCount).toBe(4);
+
+    // Import a shared file containing:
+    // Row 1: ID_COLLISION (same external_id FR-0001, completely different content)
+    // Row 2: VI_SIMILAR (same Vietnamese "Tôi mệt rồi.", different English "I am exhausted.")
+    // Row 3: CONTENT_CONFLICT (same English "I am tired.", edited Vietnamese "Tôi rất mệt.")
+    // Row 4: CONTENT_CONFLICT on QA_PAIR (same Q/A English, edited Vietnamese) -> test keep_both creates independent pair!
+    const incomingCsv = [
+      'external_id,lang,type,vi_text,target_text,phrases,answer_vi_text,answer_target_text,note',
+      'FR-0001,fr,STANDALONE,"Tôi đi học.","Je vais à l\'école.",,,,File của bạn bè share trùng mã FR-0001',
+      'EN-0099,en,STANDALONE,"Tôi mệt rồi.","I am exhausted.",,,,Cách diễn đạt khác cùng nghĩa Việt',
+      'EN-0001,en,STANDALONE,"Tôi rất mệt.","I am tired.",,,,Sửa nghĩa Việt',
+      'EN-QA1,en,QA_PAIR,"Hôm nay bạn khỏe không?","How are you?",,"Tôi rất ổn.","I am fine.",Bản cặp mới',
+    ].join('\n');
+
+    const preview = await (
+      await app.request('/api/import/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ source: 'raw', rawContent: incomingCsv, langDefault: 'en' }),
+      })
+    ).json();
+
+    expect(preview.conflictCount).toBe(4);
+    expect(preview.rows[0].action).toBe('ID_COLLISION');
+    expect(preview.rows[0].defaultResolution).toBe('keep_both');
+    expect(preview.rows[0].existingCard.targetText).toBe('Bonjour.');
+
+    expect(preview.rows[1].action).toBe('VI_SIMILAR');
+    expect(preview.rows[1].defaultResolution).toBe('keep_both');
+
+    expect(preview.rows[2].action).toBe('CONTENT_CONFLICT');
+    expect(preview.rows[2].defaultResolution).toBe('keep_local');
+
+    expect(preview.rows[3].action).toBe('CONTENT_CONFLICT');
+    expect(preview.rows[3].defaultResolution).toBe('keep_local');
+    expect(preview.rows[3].existingCard).toBeTruthy();
+    expect(preview.rows[3].existingAnswerCard).toBeTruthy();
+
+    // Commit with explicit mixed choices:
+    // Row 1 (ID_COLLISION): keep_both -> inserted with new sync_uid & externalId=null (no UNIQUE crash, Bonjour preserved!)
+    // Row 2 (VI_SIMILAR): keep_both -> inserted alongside "I am tired."
+    // Row 3 (CONTENT_CONFLICT): keep_local -> skipped, original "Tôi mệt rồi." preserved
+    // Row 4 (QA_PAIR conflict): keep_both -> creates a brand-new pair_group_id with 2 new cards
+    const commitRes = await (
+      await app.request('/api/import/commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rows: preview.rows,
+          resolutions: {
+            1: 'keep_both',
+            2: 'keep_both',
+            3: 'keep_local',
+            4: 'keep_both',
+          },
+        }),
+      })
+    ).json();
+
+    expect(commitRes.insertedCount).toBe(4); // Row1(1) + Row2(1) + Row4(2)
+    expect(commitRes.duplicatedCount).toBe(4);
+    expect(commitRes.keptLocalCount).toBe(1);
+    expect(commitRes.updatedCount).toBe(0);
+
+    const frList = await (await app.request('/api/sentences?lang=fr')).json();
+    expect(frList.total).toBe(2);
+    expect(frList.items.some((c: any) => c.targetText === 'Bonjour.')).toBe(true);
+    const sharedFr = frList.items.find((c: any) => c.targetText === "Je vais à l'école.");
+    expect(sharedFr).toBeTruthy();
+    expect(sharedFr.externalId).toBeNull(); // Collision external_id stripped cleanly
+
+    const enList = await (await app.request('/api/sentences?lang=en')).json();
+    expect(enList.total).toBe(6); // EN-0001 + EN-0099 + 2 QA pairs (4 cards)
+    const qaPairGroups = new Set(
+      enList.items.filter((c: any) => c.pairGroupId).map((c: any) => c.pairGroupId)
+    );
+    expect(qaPairGroups.size).toBe(2); // Two independent Q&A pairs
+
+    // Soft-deleted sentence must NOT be matched as ghost update; re-importing inserts a fresh active row
+    const bonjourCard = frList.items.find((c: any) => c.targetText === 'Bonjour.');
+    await app.request(`/api/sentences/${bonjourCard.id}`, { method: 'DELETE' });
+
+    const reimportPrev = await (
+      await app.request('/api/import/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          source: 'raw',
+          langDefault: 'fr',
+          rawContent:
+            'external_id,lang,type,vi_text,target_text,phrases,answer_vi_text,answer_target_text,note\nFR-0001,fr,STANDALONE,"Xin chào.","Bonjour.",,,,Nhập lại sau khi xóa',
+        }),
+      })
+    ).json();
+    expect(reimportPrev.newCount).toBe(1);
+    expect(reimportPrev.rows[0].action).toBe('NEW');
+
+    const reimportCommit = await (
+      await app.request('/api/import/commit', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ rows: reimportPrev.rows }),
+      })
+    ).json();
+    expect(reimportCommit.insertedCount).toBe(1);
+
+    const frListFinal = await (await app.request('/api/sentences?lang=fr')).json();
+    expect(frListFinal.total).toBe(2);
 
     db.close();
   });

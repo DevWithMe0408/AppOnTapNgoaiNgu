@@ -31,6 +31,8 @@ export interface CreateAppOptions {
   staticDir?: string;
   desktopMode?: boolean;
   onDesktopIdleShutdown?: () => void;
+  onIdleReleaseDb?: () => void;
+  idleDbReleaseMs?: number;
 }
 
 export function createApp(options: CreateAppOptions = {}): Hono {
@@ -59,36 +61,51 @@ export function createApp(options: CreateAppOptions = {}): Hono {
     return c.json({ error: msg, hint }, 500);
   });
 
-  // Mount REST API routes
-  const api = new Hono();
-  api.route('/', createStudyRoutes(getDb));
-  api.route('/', createSentenceRoutes(getDb));
-  api.route('/', createImportRoutes(getDb, options.masterFilePath));
-  api.route('/', createSettingsSyncRoutes(getDb));
-
-  // Quản lý vòng đời cửa sổ Edge Desktop App Mode để đóng DB sạch cho OneDrive.
-  // Lưu ý quan trọng: Khi cửa sổ bị che khuất, thu nhỏ hoặc đang mở hộp thoại Chọn File của Windows,
-  // Chromium/Edge sẽ throttle `setInterval` ở background xuống mỗi 60 giây (hoặc tạm dừng khi modal mở).
-  // Vì vậy:
-  // - Khi đóng cửa sổ thật sự (`pagehide` gửi `event: 'closing'`), Server đóng DB nhanh sau 3.5 giây.
-  // - Watchdog dự phòng (chỉ dùng khi trình duyệt bị End Task cưỡng bức không kịp bắn `pagehide`)
-  //   đặt ngưỡng an toàn 30 phút để KHÔNG BAO GIỜ tự tắt Server khi người dùng đang mở hộp thoại chọn file CSV hoặc chuyển tab!
-  const IDLE_CRASH_TIMEOUT_MS = 30 * 60 * 1000;
+  // Quản lý vòng đời cửa sổ Edge Desktop App Mode & giải phóng handle SQLite khi nhàn rỗi:
+  // - KHÔNG dùng watchdog tự tắt Server theo đồng hồ (tránh lỗi Edge Sleeping Tabs / ngủ máy làm mất kết nối Server!).
+  // - Khi người dùng để app nhàn rỗi: chỉ tự đóng handle SQLite (`onIdleReleaseDb`, mặc định 60s) để OneDrive đồng bộ an toàn,
+  //   còn HTTP Server vẫn sống và tự mở lại DB tức thì khi người dùng thao tác trở lại.
+  // - Chỉ tắt hẳn Server khi cửa sổ app thật sự đóng (`pagehide` gửi `event: 'closing'`, chờ 3s đề phòng F5 Reload).
   const activeClients = new Map<string, number>();
   let hasHadFirstClient = false;
   let pendingExitTimer: ReturnType<typeof setTimeout> | null = null;
+  let inFlightDbRequests = 0;
+  let idleDbTimer: ReturnType<typeof setTimeout> | null = null;
+  const idleDbReleaseMs = options.idleDbReleaseMs ?? 60_000;
 
-  const scheduleGracefulShutdown = (delayMs = 3500) => {
-    if (!desktopMode) return;
-    if (pendingExitTimer) clearTimeout(pendingExitTimer);
-    pendingExitTimer = setTimeout(() => {
-      const now = Date.now();
-      for (const [cid, lastSeen] of activeClients.entries()) {
-        if (now - lastSeen > IDLE_CRASH_TIMEOUT_MS) {
-          activeClients.delete(cid);
-        }
+  const clearPendingExit = () => {
+    if (pendingExitTimer) {
+      clearTimeout(pendingExitTimer);
+      pendingExitTimer = null;
+    }
+  };
+
+  const clearIdleDbTimer = () => {
+    if (idleDbTimer) {
+      clearTimeout(idleDbTimer);
+      idleDbTimer = null;
+    }
+  };
+
+  const scheduleIdleDbRelease = () => {
+    if (!options.onIdleReleaseDb || idleDbReleaseMs <= 0) return;
+    clearIdleDbTimer();
+    idleDbTimer = setTimeout(() => {
+      idleDbTimer = null;
+      if (inFlightDbRequests === 0) {
+        options.onIdleReleaseDb?.();
       }
+    }, idleDbReleaseMs);
+    idleDbTimer.unref?.();
+  };
+
+  const scheduleGracefulShutdown = (delayMs = 3000) => {
+    if (!desktopMode) return;
+    clearPendingExit();
+    pendingExitTimer = setTimeout(() => {
+      pendingExitTimer = null;
       if (activeClients.size === 0 && hasHadFirstClient) {
+        clearIdleDbTimer();
         if (options.onDesktopIdleShutdown) {
           options.onDesktopIdleShutdown();
         } else {
@@ -97,23 +114,40 @@ export function createApp(options: CreateAppOptions = {}): Hono {
         }
       }
     }, delayMs);
+    pendingExitTimer.unref?.();
   };
 
-  if (desktopMode) {
-    const watchdog = setInterval(() => {
-      if (!hasHadFirstClient) return;
-      const now = Date.now();
-      for (const [cid, lastSeen] of activeClients.entries()) {
-        if (now - lastSeen > IDLE_CRASH_TIMEOUT_MS) {
-          activeClients.delete(cid);
+  // Mount REST API routes
+  const api = new Hono();
+
+  // Theo dõi các request dùng DB để chỉ giải phóng SQLite khi hoàn toàn rảnh & hủy timer tắt nếu app đang hoạt động
+  api.use('*', async (c, next) => {
+    const reqPath = c.req.path;
+    const isHeartbeat = reqPath.endsWith('/system/heartbeat');
+    const isHealth = reqPath.endsWith('/system/health');
+
+    if (!isHeartbeat && !isHealth) {
+      clearPendingExit();
+      clearIdleDbTimer();
+      inFlightDbRequests += 1;
+    }
+
+    try {
+      await next();
+    } finally {
+      if (!isHeartbeat && !isHealth) {
+        inFlightDbRequests = Math.max(0, inFlightDbRequests - 1);
+        if (inFlightDbRequests === 0) {
+          scheduleIdleDbRelease();
         }
       }
-      if (activeClients.size === 0) {
-        scheduleGracefulShutdown(3500);
-      }
-    }, 60_000);
-    watchdog.unref?.();
-  }
+    }
+  });
+
+  api.route('/', createStudyRoutes(getDb));
+  api.route('/', createSentenceRoutes(getDb));
+  api.route('/', createImportRoutes(getDb, options.masterFilePath));
+  api.route('/', createSettingsSyncRoutes(getDb));
 
   api.get('/system/health', (c) => {
     return c.json({
@@ -145,10 +179,7 @@ export function createApp(options: CreateAppOptions = {}): Hono {
       }
     } else {
       activeClients.set(clientId, Date.now());
-      if (pendingExitTimer) {
-        clearTimeout(pendingExitTimer);
-        pendingExitTimer = null;
-      }
+      clearPendingExit();
     }
 
     return c.json({ ok: true, desktopMode });
@@ -224,7 +255,11 @@ if (isDirectRun) {
     );
   }
 
-  const app = createApp({ getDb: () => db });
+  const app = createApp({
+    getDb: getDefaultDb,
+    onIdleReleaseDb: closeDefaultDb,
+    idleDbReleaseMs: 60_000,
+  });
 
   const server = serve(
     {

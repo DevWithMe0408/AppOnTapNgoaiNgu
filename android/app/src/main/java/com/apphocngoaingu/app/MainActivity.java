@@ -519,18 +519,33 @@ public class MainActivity extends BridgeActivity {
                     form.append("&client_secret=").append(urlEnc(clientSecret));
                 }
 
-                HttpURLConnection conn = (HttpURLConnection) new URL("https://oauth2.googleapis.com/token").openConnection();
-                conn.setConnectTimeout(15000);
-                conn.setReadTimeout(15000);
-                conn.setRequestMethod("POST");
-                conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
-                conn.setDoOutput(true);
-                try (OutputStream os = conn.getOutputStream()) {
-                    os.write(form.toString().getBytes(StandardCharsets.UTF_8));
-                }
+                int status = -1;
+                String respBody = "";
+                Exception lastNetEx = null;
+                for (int attempt = 0; attempt < 3; attempt++) {
+                    try {
+                        HttpURLConnection conn = (HttpURLConnection) new URL("https://oauth2.googleapis.com/token").openConnection();
+                        conn.setConnectTimeout(15000);
+                        conn.setReadTimeout(15000);
+                        conn.setRequestMethod("POST");
+                        conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded");
+                        conn.setDoOutput(true);
+                        try (OutputStream os = conn.getOutputStream()) {
+                            os.write(form.toString().getBytes(StandardCharsets.UTF_8));
+                        }
 
-                int status = conn.getResponseCode();
-                String respBody = readAllStream(status >= 200 && status < 300 ? conn.getInputStream() : conn.getErrorStream());
+                        status = conn.getResponseCode();
+                        respBody = readAllStream(status >= 200 && status < 300 ? conn.getInputStream() : conn.getErrorStream());
+                        lastNetEx = null;
+                        break;
+                    } catch (UnknownHostException dnsEx) {
+                        lastNetEx = dnsEx;
+                        Thread.sleep(800);
+                    }
+                }
+                if (lastNetEx != null) {
+                    throw lastNetEx;
+                }
                 if (status < 200 || status >= 300) {
                     out.put("ok", false);
                     out.put("error", "Không thể làm mới Google token (HTTP " + status + "): " + respBody);

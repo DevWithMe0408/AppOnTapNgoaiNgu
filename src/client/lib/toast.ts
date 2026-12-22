@@ -57,17 +57,29 @@ function pushToast(
   title: string,
   options: ToastOptions = {}
 ): string {
-  // Chống spam trùng lặp cùng 1 thông báo liên tiếp trong vòng 1.2 giây
+  // Nếu cùng một thông báo đang hiển thị sẵn trên màn hình, làm mới thời gian thay vì xếp chồng nhiều hộp trùng nhau
   const now = Date.now();
-  const duplicate = toastsState.find(
+  const duplicateIndex = toastsState.findIndex(
     (t) =>
       t.variant === variant &&
       t.title === title &&
-      t.description === options.description &&
-      now - t.createdAt < 1200
+      t.description === options.description
   );
-  if (duplicate) {
-    return duplicate.id;
+  if (duplicateIndex !== -1) {
+    const existing = toastsState[duplicateIndex];
+    if (now - existing.createdAt >= 300) {
+      toastsState = toastsState.map((t, idx) =>
+        idx === duplicateIndex
+          ? {
+              ...t,
+              hint: options.hint ?? t.hint,
+              createdAt: now,
+            }
+          : t
+      );
+      emit();
+    }
+    return existing.id;
   }
 
   const defaultDuration =

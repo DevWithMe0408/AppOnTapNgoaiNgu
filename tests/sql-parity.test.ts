@@ -17,8 +17,10 @@ import {
   updateSettings,
 } from '../src/server/repositories/settings.repo';
 import {
+  analyzeSyncDiff,
   buildBackupPayload,
   mergeBackupIntoDb,
+  snapshotSyncedHashes,
 } from '../src/server/services/sync-merge';
 import {
   initializeSqlJsSchema,
@@ -192,7 +194,23 @@ describe('Phase 2: SqlDatabasePort Parity (node:sqlite vs sql.js WASM)', () => {
         .targetText
     ).toBe(extraNodeCard.targetText);
 
-    // Verify persistence byte round-trip
+    // Verify persistence byte round-trip + dropped UNIQUE on external_id + 3-way analyzeSyncDiff parity
+    createSentences(
+      wasmDb,
+      {
+        lang: 'fr',
+        mode: 'STANDALONE',
+        externalId: 'P-FR-1', // Same external_id allowed without UNIQUE crash!
+        viText: 'Một câu khác dùng chung mã cũ.',
+        targetText: 'Une autre phrase avec le même code.',
+      },
+      now
+    );
+    snapshotSyncedHashes(nodeDb);
+    snapshotSyncedHashes(wasmDb);
+    const diffWasm = analyzeSyncDiff(wasmDb, buildBackupPayload(nodeDb, now));
+    expect(diffWasm.conflicts).toHaveLength(0);
+
     const exportedBytes = wasmDb.exportBytes();
     expect(exportedBytes.byteLength).toBeGreaterThan(0);
     const reloaded = new SqlJsDatabaseAdapter(new SQL.Database(exportedBytes));

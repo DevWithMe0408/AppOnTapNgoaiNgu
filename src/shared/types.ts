@@ -8,7 +8,23 @@ export type ReviewGrade = 1 | 2 | 3 | 4;
 
 export type ImportRowType = 'STANDALONE' | 'QUESTION_ONLY' | 'QA_PAIR';
 
-export type UpsertAction = 'NEW' | 'UPDATED' | 'UNCHANGED' | 'ERROR';
+export type UpsertAction =
+  | 'NEW'
+  | 'UPDATED'
+  | 'UNCHANGED'
+  | 'CONTENT_CONFLICT'
+  | 'ID_COLLISION'
+  | 'VI_SIMILAR'
+  | 'ERROR';
+
+export type ImportResolutionChoice = 'keep_local' | 'use_incoming' | 'keep_both';
+
+export type ImportMatchType =
+  | 'NONE'
+  | 'SYNC_UID'
+  | 'TARGET_DEDUP'
+  | 'EXTERNAL_ID'
+  | 'VI_DEDUP';
 
 export interface SentenceToken {
   index: number;
@@ -124,6 +140,7 @@ export interface ParsedSentencePayload {
 export interface ImportRowInputDTO {
   rowNumber: number;
   externalId: string | null;
+  syncUid?: string | null;
   lang: Language;
   type: ImportRowType;
   rawViText: string;
@@ -135,12 +152,32 @@ export interface ImportRowInputDTO {
   formatError?: string | null;
 }
 
+export interface ImportExistingCardSummary {
+  id: number;
+  externalId: string | null;
+  syncUid: string | null;
+  sentenceRole: SentenceRole;
+  hasAnswer: boolean;
+  viText: string;
+  targetText: string;
+  phrases: PhraseHighlight[];
+  note: string | null;
+  status: StudyStatus;
+  memoryLevel: number;
+  repetitionCount: number;
+  contentUpdatedAt: string | null;
+}
+
 export interface ImportRowPreviewDTO extends ImportRowInputDTO {
   action: UpsertAction;
   actionReason?: string;
   errorMessage?: string;
+  matchType?: ImportMatchType;
+  defaultResolution?: ImportResolutionChoice;
   existingSentenceId?: number | null;
   existingAnswerSentenceId?: number | null;
+  existingCard?: ImportExistingCardSummary | null;
+  existingAnswerCard?: ImportExistingCardSummary | null;
   primaryParsed?: ParsedSentencePayload;
   answerParsed?: ParsedSentencePayload | null;
 }
@@ -149,6 +186,7 @@ export interface ImportPreviewResponseDTO {
   rows: ImportRowPreviewDTO[];
   newCount: number;
   updatedCount: number;
+  conflictCount: number;
   unchangedCount: number;
   errorCount: number;
 }
@@ -157,9 +195,13 @@ export interface ImportCommitResultDTO {
   insertedCount: number;
   updatedCount: number;
   skippedCount: number;
+  keptLocalCount?: number;
+  duplicatedCount?: number;
+  conflictCount?: number;
   vocabUpsertedCount: number;
   errorCount?: number;
   errorDetails?: string[];
+  warningDetails?: string[];
 }
 
 export interface ReviewSubmitRequestDTO {
@@ -388,8 +430,73 @@ export interface SyncStatusDTO {
   error?: string;
 }
 
+export type SyncConflictChoice = 'keep_local' | 'use_remote';
+
+export type SyncConflictKind =
+  | 'edit_vs_edit'
+  | 'edit_vs_delete'
+  | 'delete_vs_edit'
+  | 'first_sync_mismatch';
+
+export interface SyncConflictCardSnapshot {
+  viText: string;
+  targetText: string;
+  phrases: PhraseHighlight[];
+  note: string | null;
+  sentenceRole: SentenceRole;
+  hasAnswer: boolean;
+  deletedAt: string | null;
+  contentUpdatedAt: string | null;
+  status: StudyStatus;
+  memoryLevel: number;
+  repetitionCount: number;
+}
+
+export interface SyncConflictItemDTO {
+  conflictKey: string;
+  lang: Language;
+  pairGroupId: string | null;
+  pairOrder: 1 | 2;
+  kind: SyncConflictKind;
+  local: SyncConflictCardSnapshot;
+  remote: SyncConflictCardSnapshot;
+}
+
+export interface SyncPreviewDTO {
+  hasRemoteData: boolean;
+  remoteMeta: SyncMeta | null;
+  remoteRevision: number | null;
+  localDeviceName: string;
+  remoteDeviceName: string | null;
+  incomingNewCount: number;
+  outgoingNewCount: number;
+  autoPullUpdateCount: number;
+  autoPushUpdateCount: number;
+  autoPullDeleteCount: number;
+  autoPushDeleteCount: number;
+  incomingReviewLogsCount: number;
+  conflicts: SyncConflictItemDTO[];
+}
+
+export interface SyncResolveRequestDTO {
+  expectedRevision: number | null;
+  resolutions: Record<string, SyncConflictChoice>;
+  pushAfterMerge?: boolean;
+}
+
+export interface SyncResolveResponseDTO {
+  ok: boolean;
+  pushed: boolean;
+  remoteMeta: SyncMeta | null;
+  mergeResult: SyncMergeResultDTO;
+  settings: AppSettingsDTO;
+  todayProgress: TodayProgressDTO;
+}
+
 export interface SyncPullResponseDTO {
   pulled: boolean;
+  needsResolution?: boolean;
+  preview?: SyncPreviewDTO | null;
   remoteMeta: SyncMeta | null;
   mergeResult: SyncMergeResultDTO | null;
   settings: AppSettingsDTO;
@@ -399,7 +506,9 @@ export interface SyncPullResponseDTO {
 export interface SyncPushResponseDTO {
   pushed: boolean;
   pulledBeforePush: boolean;
-  remoteMeta: SyncMeta;
+  needsResolution?: boolean;
+  preview?: SyncPreviewDTO | null;
+  remoteMeta: SyncMeta | null;
   mergeResult: SyncMergeResultDTO | null;
   settings: AppSettingsDTO;
 }

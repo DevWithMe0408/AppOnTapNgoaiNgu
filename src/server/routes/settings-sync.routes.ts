@@ -6,6 +6,8 @@ import type {
   SyncMeta,
   SyncPullResponseDTO,
   SyncPushResponseDTO,
+  SyncResolveRequestDTO,
+  SyncResolveResponseDTO,
   SyncStatusDTO,
   UpdateSettingsRequestDTO,
 } from '../../shared/types';
@@ -25,8 +27,10 @@ import {
   refreshGoogleAccessToken,
 } from '../services/google-oauth';
 import {
+  analyzeSyncDiff,
   buildBackupPayload,
   mergeBackupIntoDb,
+  snapshotSyncedHashes,
   SYNC_SCHEMA_VERSION,
   validateBackupPayload,
 } from '../services/sync-merge';
@@ -42,14 +46,18 @@ export interface SettingsSyncRoutesOptions {
   adapterFactory?: (folderPath: string) => SyncStorageAdapter;
 }
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+async function withTimeout<T>(
+  promise: Promise<T>,
+  timeoutMs: number,
+  label = 'nguồn đồng bộ (Google Drive / Thư mục Sync)'
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | null = null;
   try {
     return await Promise.race([
       promise,
       new Promise<T>((_, reject) => {
         timer = setTimeout(
-          () => reject(new Error('Quá thời gian chờ khi truy cập thư mục Sync.')),
+          () => reject(new Error(`Quá thời gian chờ khi kết nối ${label}.`)),
           timeoutMs
         );
       }),
@@ -250,7 +258,7 @@ export function createSettingsSyncRoutes(
       return c.json({ error: 'Chưa cấu hình nguồn đồng bộ Cloud.' }, 400);
     }
     try {
-      const data = await withTimeout(resolved.adapter.readData(), 15000);
+      const data = await withTimeout(resolved.adapter.readData(), 25000);
       if (!data) {
         return c.json({ error: 'Chưa có bản sao dữ liệu nào trên Cloud.' }, 404);
       }
@@ -299,7 +307,7 @@ export function createSettingsSyncRoutes(
     }
 
     try {
-      const remoteMeta = await withTimeout(resolved.adapter.readMeta(), 6000);
+      const remoteMeta = await withTimeout(resolved.adapter.readMeta(), 15000);
       const hasRemoteUpdate = Boolean(
         remoteMeta && remoteMeta.revision > settings.lastSyncedRevision
       );
@@ -340,6 +348,37 @@ export function createSettingsSyncRoutes(
     }
   });
 
+  router.post('/sync/preview', async (c) => {
+    const db = getDb();
+    const currentSettings = getSettings(db);
+    const resolved = resolveActiveAdapter(currentSettings);
+    if (!resolved) {
+      return c.json(
+        { error: 'Chưa cấu hình nguồn đồng bộ (Google Drive hoặc Thư mục Sync).' },
+        400
+      );
+    }
+
+    try {
+      const [remoteMeta, remoteData] = await Promise.all([
+        withTimeout(resolved.adapter.readMeta(), 15000),
+        withTimeout(resolved.adapter.readData(), 25000),
+      ]);
+      const preview = analyzeSyncDiff(db, remoteData, remoteMeta);
+      return c.json(preview);
+    } catch (err) {
+      return c.json(
+        {
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Lỗi khi kiểm tra thay đổi từ nguồn Sync.',
+        },
+        400
+      );
+    }
+  });
+
   router.post('/sync/pull', async (c) => {
     const db = getDb();
     const currentSettings = getSettings(db);
@@ -353,14 +392,16 @@ export function createSettingsSyncRoutes(
 
     try {
       const [remoteMeta, remoteData] = await Promise.all([
-        withTimeout(resolved.adapter.readMeta(), 6000),
-        withTimeout(resolved.adapter.readData(), 15000),
+        withTimeout(resolved.adapter.readMeta(), 15000),
+        withTimeout(resolved.adapter.readData(), 25000),
       ]);
 
       if (!remoteData) {
         const todayProgress = getTodayProgress(db, currentSettings);
         const res: SyncPullResponseDTO = {
           pulled: false,
+          needsResolution: false,
+          preview: null,
           remoteMeta,
           mergeResult: null,
           settings: currentSettings,
@@ -369,15 +410,40 @@ export function createSettingsSyncRoutes(
         return c.json(res);
       }
 
-      const mergeResult = mergeBackupIntoDb(db, remoteData, { mode: 'merge' });
+      const preview = analyzeSyncDiff(db, remoteData, remoteMeta);
+      if (preview.conflicts.length > 0) {
+        const todayProgress = getTodayProgress(db, currentSettings);
+        const res: SyncPullResponseDTO = {
+          pulled: false,
+          needsResolution: true,
+          preview,
+          remoteMeta,
+          mergeResult: null,
+          settings: currentSettings,
+          todayProgress,
+        };
+        return c.json(res);
+      }
+
+      const mergeResult = mergeBackupIntoDb(db, remoteData, {
+        mode: 'merge',
+        updateSyncedBaseline: true,
+      });
       const nowIso = new Date().toISOString();
       if (remoteMeta) {
-        // Nếu local không có thay đổi chưa push thì có thể clear pending; ngược lại giữ nguyên để lần push sau upload bản đã gộp
+        const noLocalPending =
+          !currentSettings.hasPendingChanges &&
+          preview.outgoingNewCount === 0 &&
+          preview.autoPushUpdateCount === 0 &&
+          preview.autoPushDeleteCount === 0;
+        if (noLocalPending) {
+          snapshotSyncedHashes(db);
+        }
         markSynced(
           db,
           Math.max(currentSettings.lastSyncedRevision, remoteMeta.revision),
           nowIso,
-          !currentSettings.hasPendingChanges
+          noLocalPending
         );
       }
 
@@ -385,6 +451,8 @@ export function createSettingsSyncRoutes(
       const todayProgress = getTodayProgress(db, settings);
       const res: SyncPullResponseDTO = {
         pulled: true,
+        needsResolution: false,
+        preview,
         remoteMeta,
         mergeResult,
         settings,
@@ -417,19 +485,35 @@ export function createSettingsSyncRoutes(
 
     try {
       const adapter = resolved.adapter;
-      const existingRemoteMeta = await withTimeout(adapter.readMeta(), 6000);
+      const existingRemoteMeta = await withTimeout(adapter.readMeta(), 15000);
 
       let pulledBeforePush = false;
       let mergeResult = null;
       let baseRevision = currentSettings.lastSyncedRevision;
 
-      // Optimistic lock: nếu remote có revision mới hơn local.lastSyncedRevision -> Pull + Merge trước khi Push
+      // Optimistic lock: nếu remote có revision mới hơn local.lastSyncedRevision -> kiểm tra 3-Way Diff trước khi Merge & Push
       if (existingRemoteMeta) {
         baseRevision = Math.max(baseRevision, existingRemoteMeta.revision);
         if (existingRemoteMeta.revision > currentSettings.lastSyncedRevision) {
-          const remoteData = await withTimeout(adapter.readData(), 15000);
+          const remoteData = await withTimeout(adapter.readData(), 25000);
           if (remoteData) {
-            mergeResult = mergeBackupIntoDb(db, remoteData, { mode: 'merge' });
+            const preview = analyzeSyncDiff(db, remoteData, existingRemoteMeta);
+            if (preview.conflicts.length > 0) {
+              const res: SyncPushResponseDTO = {
+                pushed: false,
+                pulledBeforePush: false,
+                needsResolution: true,
+                preview,
+                remoteMeta: existingRemoteMeta,
+                mergeResult: null,
+                settings: currentSettings,
+              };
+              return c.json(res);
+            }
+            mergeResult = mergeBackupIntoDb(db, remoteData, {
+              mode: 'merge',
+              updateSyncedBaseline: true,
+            });
             pulledBeforePush = true;
           }
         }
@@ -452,12 +536,15 @@ export function createSettingsSyncRoutes(
         contentHash,
       };
 
-      await withTimeout(adapter.write(newMeta, payload), 10000);
+      await withTimeout(adapter.write(newMeta, payload), 25000);
+      snapshotSyncedHashes(db);
       markSynced(db, nextRevision, nowIso, true);
 
       const res: SyncPushResponseDTO = {
         pushed: true,
         pulledBeforePush,
+        needsResolution: false,
+        preview: null,
         remoteMeta: newMeta,
         mergeResult,
         settings: getSettings(db),
@@ -470,6 +557,121 @@ export function createSettingsSyncRoutes(
             err instanceof Error
               ? err.message
               : 'Lỗi khi đẩy dữ liệu lên thư mục Sync.',
+        },
+        400
+      );
+    }
+  });
+
+  router.post('/sync/resolve-and-sync', async (c) => {
+    const db = getDb();
+    const currentSettings = getSettings(db);
+    const resolved = resolveActiveAdapter(currentSettings);
+    if (!resolved) {
+      return c.json(
+        { error: 'Chưa cấu hình nguồn đồng bộ (Google Drive hoặc Thư mục Sync).' },
+        400
+      );
+    }
+
+    try {
+      const body = (await c.req.json()) as SyncResolveRequestDTO;
+      const adapter = resolved.adapter;
+      const currentRemoteMeta = await withTimeout(adapter.readMeta(), 15000);
+      const currentRev = currentRemoteMeta?.revision ?? null;
+
+      // Chống Race Condition: kiểm tra revision trên Drive không bị thiết bị khác thay đổi trong lúc người dùng chọn
+      if (currentRev !== body.expectedRevision) {
+        return c.json(
+          {
+            error:
+              'Dữ liệu trên Cloud vừa được thiết bị khác cập nhật mới hơn trong lúc bạn chọn. Vui lòng tải lại danh sách thay đổi trước khi xác nhận.',
+            code: 'REVISION_MISMATCH',
+          },
+          409
+        );
+      }
+
+      const remoteData = currentRemoteMeta
+        ? await withTimeout(adapter.readData(), 25000)
+        : null;
+
+      const now = new Date();
+      const nowIso = now.toISOString();
+      const mergeResult = remoteData
+        ? mergeBackupIntoDb(
+            db,
+            remoteData,
+            {
+              mode: 'merge',
+              resolutions: body.resolutions ?? {},
+              updateSyncedBaseline: true,
+            },
+            now
+          )
+        : {
+            mode: 'merge' as const,
+            settingsFieldsUpdated: 0,
+            vocabInserted: 0,
+            sentencesInserted: 0,
+            sentencesUpdated: 0,
+            sentencesSoftDeleted: 0,
+            reviewLogsInserted: 0,
+            srsReplayedCount: 0,
+          };
+
+      const pushAfterMerge = body.pushAfterMerge !== false;
+      let finalMeta: SyncMeta | null = currentRemoteMeta;
+
+      if (pushAfterMerge) {
+        const baseRevision = Math.max(
+          currentSettings.lastSyncedRevision,
+          currentRemoteMeta?.revision ?? 0
+        );
+        const nextRevision = baseRevision + 1;
+        const payload = buildBackupPayload(db, now);
+        const contentHash = computeSyncContentHash(payload);
+        const latestSettings = getSettings(db);
+        const newMeta: SyncMeta = {
+          schemaVersion: SYNC_SCHEMA_VERSION,
+          profileId: latestSettings.profileId,
+          revision: nextRevision,
+          updatedAt: nowIso,
+          deviceId: latestSettings.deviceId,
+          deviceName: latestSettings.deviceName,
+          contentHash,
+        };
+        await withTimeout(adapter.write(newMeta, payload), 25000);
+        snapshotSyncedHashes(db);
+        markSynced(db, nextRevision, nowIso, true);
+        finalMeta = newMeta;
+      } else if (currentRemoteMeta) {
+        markSynced(
+          db,
+          Math.max(currentSettings.lastSyncedRevision, currentRemoteMeta.revision),
+          nowIso,
+          false
+        );
+      }
+
+      const settings = getSettings(db);
+      const todayProgress = getTodayProgress(db, settings);
+      const res: SyncResolveResponseDTO = {
+        ok: true,
+        pushed: pushAfterMerge,
+        remoteMeta: finalMeta,
+        mergeResult,
+        settings,
+        todayProgress,
+      };
+      return c.json(res);
+    } catch (err) {
+      return c.json(
+        {
+          error:
+            err instanceof Error
+              ? err.message
+              : 'Lỗi khi xác nhận giải quyết xung đột đồng bộ.',
         },
         400
       );

@@ -28,6 +28,7 @@ import {
   updateSettings,
 } from '../src/server/repositories/settings.repo';
 import {
+  analyzeSyncDiff,
   buildBackupPayload,
   mergeBackupIntoDb,
 } from '../src/server/services/sync-merge';
@@ -579,5 +580,214 @@ describe('Personalization Settings & Local-First Sync', () => {
       true
     );
     expect(afterNewFail.map((c) => c.id)).toEqual([1, 2, 3, 4, 3]);
+  });
+
+  it('detects 3-way true conflicts (edit_vs_edit & edit_vs_delete), enforces 409 optimistic lock, preserves SRS on resolution, and never merges unrelated same external_id', async () => {
+    const syncDir = makeTempDir('apphoc-3way-sync-');
+    const dbA = openDatabase(':memory:');
+    const dbB = openDatabase(':memory:');
+    const appA = createApp({ getDb: () => dbA });
+    const appB = createApp({ getDb: () => dbB });
+
+    // Configure both devices to the same sync folder
+    await appA.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'Windows-PC', syncFolderPath: syncDir }),
+    });
+    await appB.request('/api/settings', {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ deviceName: 'Galaxy-A56', syncFolderPath: syncDir }),
+    });
+
+    // Seed 3 cards on Device A and push rev #1
+    const [card1] = createSentences(dbA, {
+      lang: 'en',
+      mode: 'STANDALONE',
+      externalId: 'C-1',
+      viText: 'Bản gốc câu 1',
+      targetText: 'Original sentence one.',
+    });
+    const [card2] = createSentences(dbA, {
+      lang: 'en',
+      mode: 'STANDALONE',
+      externalId: 'C-2',
+      viText: 'Bản gốc câu 2',
+      targetText: 'Original sentence two.',
+    });
+    const [card3] = createSentences(dbA, {
+      lang: 'en',
+      mode: 'STANDALONE',
+      externalId: 'C-3',
+      viText: 'Bản gốc câu 3',
+      targetText: 'Original sentence three.',
+    });
+
+    const push1 = await (await appA.request('/api/sync/push', { method: 'POST' })).json();
+    expect(push1.pushed).toBe(true);
+    expect(push1.remoteMeta.revision).toBe(1);
+
+    // Device B pulls rev #1 -> both now share synced_content_hash baseline!
+    const pullB1 = await (await appB.request('/api/sync/pull', { method: 'POST' })).json();
+    expect(pullB1.pulled).toBe(true);
+    expect(pullB1.needsResolution).toBe(false);
+
+    const bCard1 = listSentences(dbB, { lang: 'en', search: 'one' }).items[0];
+    const bCard2 = listSentences(dbB, { lang: 'en', search: 'two' }).items[0];
+    const bCard3 = listSentences(dbB, { lang: 'en', search: 'three' }).items[0];
+
+    // 1. One-sided edit on A only (card3) -> fast-forward with ZERO conflicts!
+    updateSentenceContent(dbA, card3.id, {
+      viText: 'Câu 3 sửa 1 chiều từ PC',
+      targetText: 'Sentence three edited on PC.',
+    });
+    const push2 = await (await appA.request('/api/sync/push', { method: 'POST' })).json();
+    expect(push2.pushed).toBe(true);
+    expect(push2.remoteMeta.revision).toBe(2);
+
+    const pullB2 = await (await appB.request('/api/sync/pull', { method: 'POST' })).json();
+    expect(pullB2.pulled).toBe(true);
+    expect(pullB2.needsResolution).toBe(false);
+    expect(getSentenceById(dbB, bCard3.id)!.targetText).toBe('Sentence three edited on PC.');
+
+    // 2. Concurrent TRUE CONFLICTS + Concurrent SRS reviews + Same external_id collision offline:
+    // - Both A & B edit card1 differently AND both review card1 (different review logs!)
+    // - A edits card2 while B deletes card2 (edit_vs_delete)
+    // - Both A & B independently create different FR sentences using the SAME external_id "FR-SHARED-1"
+    const t1 = new Date('2026-12-20T09:00:00.000Z');
+    const t2 = new Date('2026-12-20T10:00:00.000Z');
+
+    updateSentenceContent(
+      dbA,
+      card1.id,
+      { viText: 'Câu 1 sửa trên PC', targetText: 'Sentence one edited on PC.' },
+      t1
+    );
+    recordReview(
+      dbA,
+      { sentenceId: card1.id, grade: 3, hintsUsedCount: 0, wrongWords: [], durationMs: 1000 },
+      t1
+    );
+    updateSentenceContent(
+      dbA,
+      card2.id,
+      { viText: 'Câu 2 sửa trên PC', targetText: 'Sentence two edited on PC.' },
+      t1
+    );
+    createSentences(dbA, {
+      lang: 'fr',
+      mode: 'STANDALONE',
+      externalId: 'FR-SHARED-1',
+      viText: 'Câu Pháp máy PC',
+      targetText: 'Bonjour depuis le PC.',
+    });
+
+    // Push A -> rev #3
+    const push3 = await (await appA.request('/api/sync/push', { method: 'POST' })).json();
+    expect(push3.pushed).toBe(true);
+    expect(push3.remoteMeta.revision).toBe(3);
+
+    // Offline changes on B (still at rev #2)
+    updateSentenceContent(
+      dbB,
+      bCard1.id,
+      { viText: 'Câu 1 sửa trên Android', targetText: 'Sentence one edited on Android.' },
+      t2
+    );
+    recordReview(
+      dbB,
+      { sentenceId: bCard1.id, grade: 4, hintsUsedCount: 0, wrongWords: [], durationMs: 800 },
+      t2
+    );
+    deleteSentence(dbB, bCard2.id, false, t2);
+    createSentences(dbB, {
+      lang: 'fr',
+      mode: 'STANDALONE',
+      externalId: 'FR-SHARED-1',
+      viText: 'Câu Pháp máy Android',
+      targetText: 'Salut depuis Android.',
+    });
+
+    // Preview & Push on B MUST pause and return needsResolution = true with 2 true conflicts!
+    const previewB = await (await appB.request('/api/sync/preview', { method: 'POST' })).json();
+    expect(previewB.remoteRevision).toBe(3);
+    expect(previewB.conflicts).toHaveLength(2);
+    expect(previewB.incomingNewCount).toBe(1); // FR sentence from PC
+    expect(previewB.outgoingNewCount).toBe(1); // FR sentence from Android
+
+    const pushBBlocked = await (await appB.request('/api/sync/push', { method: 'POST' })).json();
+    expect(pushBBlocked.pushed).toBe(false);
+    expect(pushBBlocked.needsResolution).toBe(true);
+    expect(pushBBlocked.preview.conflicts).toHaveLength(2);
+
+    const c1Conflict = previewB.conflicts.find((c: any) => c.conflictKey === bCard1.syncUid);
+    const c2Conflict = previewB.conflicts.find((c: any) => c.conflictKey === bCard2.syncUid);
+    expect(c1Conflict.kind).toBe('edit_vs_edit');
+    expect(c2Conflict.kind).toBe('delete_vs_edit');
+
+    // Optimistic lock test: wrong expectedRevision -> 409 Conflict!
+    const staleRes = await appB.request('/api/sync/resolve-and-sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedRevision: 999,
+        resolutions: {
+          [c1Conflict.conflictKey]: 'keep_local',
+          [c2Conflict.conflictKey]: 'use_remote',
+        },
+        pushAfterMerge: true,
+      }),
+    });
+    expect(staleRes.status).toBe(409);
+
+    // Resolve properly on B:
+    // - card1: keep_local (Android's text wins)
+    // - card2: use_remote (restore PC's edited card2 instead of B's delete!)
+    const resolveOk = await appB.request('/api/sync/resolve-and-sync', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        expectedRevision: 3,
+        resolutions: {
+          [c1Conflict.conflictKey]: 'keep_local',
+          [c2Conflict.conflictKey]: 'use_remote',
+        },
+        pushAfterMerge: true,
+      }),
+    });
+    expect(resolveOk.status).toBe(200);
+    const resolveJson = await resolveOk.json();
+    expect(resolveJson.pushed).toBe(true);
+    expect(resolveJson.remoteMeta.revision).toBe(4);
+
+    // Verify B's state: card1 kept Android text AND replayed BOTH review logs (repetitionCount = 2)!
+    const bCard1After = getSentenceById(dbB, bCard1.id)!;
+    expect(bCard1After.targetText).toBe('Sentence one edited on Android.');
+    expect(bCard1After.repetitionCount).toBe(2);
+
+    // card2 was restored from PC!
+    const bCard2After = getSentenceById(dbB, bCard2.id)!;
+    expect(bCard2After).toBeTruthy();
+    expect(bCard2After.targetText).toBe('Sentence two edited on PC.');
+
+    // BOTH unrelated FR sentences with the same external_id "FR-SHARED-1" coexist cleanly!
+    const frListB = listSentences(dbB, { lang: 'fr' });
+    expect(frListB.total).toBe(2);
+
+    // Device A pulls rev #4 cleanly with 0 conflicts and matches B!
+    const pullA = await (await appA.request('/api/sync/pull', { method: 'POST' })).json();
+    expect(pullA.pulled).toBe(true);
+    expect(pullA.needsResolution).toBe(false);
+    expect(getSentenceById(dbA, card1.id)!.targetText).toBe('Sentence one edited on Android.');
+    expect(getSentenceById(dbA, card1.id)!.repetitionCount).toBe(2);
+    expect(listSentences(dbA, { lang: 'fr' }).total).toBe(2);
+
+    // analyzeSyncDiff should now report 0 conflicts
+    const finalDiffA = analyzeSyncDiff(dbA, buildBackupPayload(dbB));
+    expect(finalDiffA.conflicts).toHaveLength(0);
+
+    dbA.close();
+    dbB.close();
   });
 });

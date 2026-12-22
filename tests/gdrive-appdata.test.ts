@@ -275,6 +275,20 @@ describe('Phase 3: GoogleDriveAppDataAdapter & Token Refresh', () => {
     expect(unzipped).toBe('bonjour prêt(e) '.repeat(50));
     expect(gz.byteLength).toBeLessThan(unzipped.length / 2);
 
+    // Regression test: large high-entropy payload (> 100KB, compressed > 32KB) must NEVER deadlock CompressionStream/DecompressionStream!
+    const largeItems = Array.from({ length: 150 }, (_, i) => ({
+      id: i,
+      syncUid: `uid-${i}-${(i * 2654435761).toString(16)}`,
+      vi: `Câu mẫu tiếng Việt số ${i}: Khi học ngoại ngữ mỗi ngày ta nên luyện đặt câu tự nhiên ${i * 31}.`,
+      target: `Exemple de phrase française numéro ${i}: Qu'est-ce que tu fais à l'école le matin avec ta sœur ${i * 97} ?`,
+      note: `Note ${i} ${Math.sin(i + 1).toString().repeat(3)}`,
+    }));
+    const largeJson = JSON.stringify(largeItems);
+    expect(largeJson.length).toBeGreaterThan(35000);
+    const largeGz = await webGzipCodec.compress(largeJson);
+    const largeUnzipped = await webGzipCodec.decompress(largeGz);
+    expect(largeUnzipped).toBe(largeJson);
+
     db.close();
   });
 

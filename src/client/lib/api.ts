@@ -1,6 +1,7 @@
 import type {
   ImportCommitResultDTO,
   ImportPreviewResponseDTO,
+  ImportResolutionChoice,
   ImportRowInputDTO,
   Language,
   LanguageStatsDTO,
@@ -11,8 +12,11 @@ import type {
   SettingsResponseDTO,
   SyncBackupPayload,
   SyncMergeResultDTO,
+  SyncPreviewDTO,
   SyncPullResponseDTO,
   SyncPushResponseDTO,
+  SyncResolveRequestDTO,
+  SyncResolveResponseDTO,
   SyncStatusDTO,
   UpdateSettingsRequestDTO,
 } from '../../shared/types';
@@ -28,16 +32,23 @@ export class ApiRequestError extends Error {
   readonly hint?: string;
   readonly status?: number;
   readonly alreadyToasted: boolean;
+  readonly isConnectionError: boolean;
 
   constructor(
     message: string,
-    opts: { hint?: string; status?: number; alreadyToasted?: boolean } = {}
+    opts: {
+      hint?: string;
+      status?: number;
+      alreadyToasted?: boolean;
+      isConnectionError?: boolean;
+    } = {}
   ) {
     super(message);
     this.name = 'ApiRequestError';
     this.hint = opts.hint;
     this.status = opts.status;
     this.alreadyToasted = opts.alreadyToasted ?? false;
+    this.isConnectionError = opts.isConnectionError ?? false;
   }
 }
 
@@ -62,26 +73,45 @@ async function requestJson<T>(
   init?: RequestInit,
   options?: { silentErrorToast?: boolean }
 ): Promise<T> {
+  const method = (init?.method ?? 'GET').toUpperCase();
+  const canAutoRetry = method === 'GET' || method === 'HEAD';
+  const fetchInit: RequestInit = {
+    ...init,
+    headers: {
+      'Content-Type': 'application/json',
+      ...(init?.headers ?? {}),
+    },
+  };
+
   let res: Response;
   try {
-    res = await fetch(url, {
-      ...init,
-      headers: {
-        'Content-Type': 'application/json',
-        ...(init?.headers ?? {}),
-      },
-    });
+    res = await fetch(url, fetchInit);
   } catch {
-    const msg = 'Không kết nối được tới Local Server (127.0.0.1:3847)';
-    const hint =
-      'Tiến trình Server ngầm có thể đã tắt. Hãy đóng cửa sổ này và mở lại ứng dụng qua Start-App-Silent.vbs (hoặc Start-App.bat).';
-    if (!options?.silentErrorToast) {
-      toast.error(msg, { hint });
+    if (canAutoRetry) {
+      // Thử lại 1 lần sau 350ms để tự vượt qua lỗi ngắt socket tạm thời khi Windows/Edge vừa tỉnh giấc
+      await new Promise((resolve) => window.setTimeout(resolve, 350));
+      try {
+        res = await fetch(url, fetchInit);
+      } catch {
+        res = undefined as unknown as Response;
+      }
+    } else {
+      res = undefined as unknown as Response;
     }
-    throw new ApiRequestError(msg, {
-      hint,
-      alreadyToasted: !options?.silentErrorToast,
-    });
+
+    if (!res) {
+      const msg = 'Không kết nối được tới Local Server (127.0.0.1:3847)';
+      const hint =
+        'Tiến trình Server ngầm có thể đã bị tắt. Hãy bấm "Thử lại", hoặc mở lại ứng dụng qua AppOnTapNgoaiNgu.exe / Start-App-Silent.vbs (cửa sổ này sẽ tự kết nối lại).';
+      if (!options?.silentErrorToast) {
+        toast.error(msg, { hint });
+      }
+      throw new ApiRequestError(msg, {
+        hint,
+        alreadyToasted: !options?.silentErrorToast,
+        isConnectionError: true,
+      });
+    }
   }
 
   const data = await res.json().catch(() => ({}));
@@ -108,7 +138,36 @@ async function requestJson<T>(
   return data as T;
 }
 
+async function runAndroidCall<T>(
+  fn: () => Promise<T>,
+  options?: { silentErrorToast?: boolean }
+): Promise<T> {
+  try {
+    return await fn();
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : 'Thao tác gặp lỗi trên thiết bị.';
+    if (!options?.silentErrorToast) {
+      toast.error('Thao tác gặp lỗi', {
+        description: errMsg,
+      });
+    }
+    throw new ApiRequestError(errMsg, {
+      alreadyToasted: !options?.silentErrorToast,
+    });
+  }
+}
+
 export const api = {
+  async checkHealth(): Promise<boolean> {
+    if (isNativeAndroid()) return true;
+    try {
+      const res = await fetch('/api/system/health', { cache: 'no-store' });
+      return res.ok;
+    } catch {
+      return false;
+    }
+  },
+
   async getStats(): Promise<LanguageStatsDTO> {
     if (isNativeAndroid()) return (await loadAndroidApi()).getStats();
     return requestJson<LanguageStatsDTO>('/api/stats');
@@ -240,6 +299,7 @@ export const api = {
     rows?: ImportRowInputDTO[];
     rawContent?: string;
     langDefault?: Language;
+    resolutions?: Record<number, ImportResolutionChoice>;
   }): Promise<ImportCommitResultDTO> {
     if (isNativeAndroid()) return (await loadAndroidApi()).commitImport(payload);
     return requestJson<ImportCommitResultDTO>('/api/import/commit', {
@@ -322,8 +382,17 @@ export const api = {
     return requestJson<SyncStatusDTO>('/api/sync/status', undefined, options);
   },
 
+  async previewSync(options?: { silentErrorToast?: boolean }): Promise<SyncPreviewDTO> {
+    if (isNativeAndroid()) {
+      return runAndroidCall(async () => (await loadAndroidApi()).previewSync(), options);
+    }
+    return requestJson<SyncPreviewDTO>('/api/sync/preview', { method: 'POST' }, options);
+  },
+
   async pullSync(options?: { silentErrorToast?: boolean }): Promise<SyncPullResponseDTO> {
-    if (isNativeAndroid()) return (await loadAndroidApi()).pullSync();
+    if (isNativeAndroid()) {
+      return runAndroidCall(async () => (await loadAndroidApi()).pullSync(), options);
+    }
     return requestJson<SyncPullResponseDTO>(
       '/api/sync/pull',
       { method: 'POST' },
@@ -332,10 +401,32 @@ export const api = {
   },
 
   async pushSync(options?: { silentErrorToast?: boolean }): Promise<SyncPushResponseDTO> {
-    if (isNativeAndroid()) return (await loadAndroidApi()).pushSync();
+    if (isNativeAndroid()) {
+      return runAndroidCall(async () => (await loadAndroidApi()).pushSync(), options);
+    }
     return requestJson<SyncPushResponseDTO>(
       '/api/sync/push',
       { method: 'POST' },
+      options
+    );
+  },
+
+  async resolveAndSync(
+    payload: SyncResolveRequestDTO,
+    options?: { silentErrorToast?: boolean }
+  ): Promise<SyncResolveResponseDTO> {
+    if (isNativeAndroid()) {
+      return runAndroidCall(
+        async () => (await loadAndroidApi()).resolveAndSync(payload),
+        options
+      );
+    }
+    return requestJson<SyncResolveResponseDTO>(
+      '/api/sync/resolve-and-sync',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      },
       options
     );
   },
@@ -394,6 +485,43 @@ export const api = {
   },
 };
 
+const DESKTOP_CLIENT_ID_KEY = 'apphoc_desktop_client_id';
+let fallbackDesktopClientId: string | null = null;
+
+function getOrCreateDesktopClientId(): string {
+  try {
+    const existing = window.sessionStorage.getItem(DESKTOP_CLIENT_ID_KEY);
+    if (existing) return existing;
+    const generated = `win_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    window.sessionStorage.setItem(DESKTOP_CLIENT_ID_KEY, generated);
+    return generated;
+  } catch {
+    if (!fallbackDesktopClientId) {
+      fallbackDesktopClientId = `win_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+    }
+    return fallbackDesktopClientId;
+  }
+}
+
+export async function pingDesktopServer(): Promise<boolean> {
+  if (isNativeMobilePlatform()) {
+    return true;
+  }
+  const clientId = getOrCreateDesktopClientId();
+  try {
+    const res = await fetch('/api/system/heartbeat', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ clientId, event: 'ping' }),
+      keepalive: true,
+      cache: 'no-store',
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Duy trì tín hiệu Heartbeat với Backend khi mở qua Microsoft Edge Desktop App Mode.
  * Không chạy khi ở môi trường Native Mobile (Android APK).
@@ -402,17 +530,10 @@ export function startDesktopHeartbeat(): () => void {
   if (isNativeMobilePlatform()) {
     return () => {};
   }
-  const clientId = `win_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 7)}`;
+  const clientId = getOrCreateDesktopClientId();
 
   const sendPing = () => {
-    fetch('/api/system/heartbeat', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ clientId, event: 'ping' }),
-      keepalive: true,
-    }).catch(() => {
-      // ignore offline/dev reload transient errors
-    });
+    void pingDesktopServer();
   };
 
   sendPing();
@@ -424,7 +545,13 @@ export function startDesktopHeartbeat(): () => void {
     }
   };
 
-  const handlePageHide = () => {
+  const handleResumeOrOnline = () => {
+    sendPing();
+  };
+
+  const handlePageHide = (event: PageTransitionEvent) => {
+    // Không gửi tín hiệu đóng cửa sổ nếu trình duyệt chỉ đưa trang vào BFCache/ngủ tạm
+    if (event.persisted) return;
     try {
       navigator.sendBeacon(
         '/api/system/heartbeat',
@@ -436,13 +563,19 @@ export function startDesktopHeartbeat(): () => void {
   };
 
   window.addEventListener('focus', handleVisibilityOrFocus);
+  window.addEventListener('pageshow', handleResumeOrOnline);
+  window.addEventListener('online', handleResumeOrOnline);
   document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+  document.addEventListener('resume', handleResumeOrOnline);
   window.addEventListener('pagehide', handlePageHide);
 
   return () => {
     window.clearInterval(intervalId);
     window.removeEventListener('focus', handleVisibilityOrFocus);
+    window.removeEventListener('pageshow', handleResumeOrOnline);
+    window.removeEventListener('online', handleResumeOrOnline);
     document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    document.removeEventListener('resume', handleResumeOrOnline);
     window.removeEventListener('pagehide', handlePageHide);
   };
 }

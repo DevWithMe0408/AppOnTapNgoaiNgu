@@ -36,7 +36,9 @@ interface SettingsViewProps {
   ) => void;
   onDataChanged: () => void;
   onManualSyncNow: () => Promise<void>;
+  onPreviewSyncNow: () => Promise<void>;
   syncingNow: boolean;
+  previewingSync: boolean;
 }
 
 const DAILY_NEW_PRESETS: Array<{ value: number; label: string }> = [
@@ -73,7 +75,9 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onSettingsUpdated,
   onDataChanged,
   onManualSyncNow,
+  onPreviewSyncNow,
   syncingNow,
+  previewingSync,
 }) => {
   const [displayName, setDisplayName] = useState('Bạn');
   const [deviceName, setDeviceName] = useState('Desktop');
@@ -932,22 +936,41 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </label>
               </div>
 
-              <button
-                type="button"
-                onClick={onManualSyncNow}
-                disabled={
-                  syncingNow ||
-                  syncProvider === 'none' ||
-                  (syncProvider === 'local_folder' && !syncFolderPath.trim()) ||
-                  (syncProvider === 'google_drive_appdata' && !googleConnected)
-                }
-                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold transition cursor-pointer"
-              >
-                <RefreshCw
-                  className={`w-3.5 h-3.5 ${syncingNow ? 'animate-spin' : ''}`}
-                />
-                {syncingNow ? 'Đang đồng bộ...' : 'Đồng bộ ngay'}
-              </button>
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={onPreviewSyncNow}
+                  disabled={
+                    previewingSync ||
+                    syncingNow ||
+                    syncProvider === 'none' ||
+                    (syncProvider === 'local_folder' && !syncFolderPath.trim()) ||
+                    (syncProvider === 'google_drive_appdata' && !googleConnected)
+                  }
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-indigo-300 bg-indigo-50 hover:bg-indigo-100 disabled:opacity-50 text-indigo-800 text-xs font-semibold transition cursor-pointer"
+                >
+                  <Cloud className="w-3.5 h-3.5" />
+                  {previewingSync ? 'Đang kiểm tra...' : 'Kiểm tra thay đổi'}
+                </button>
+
+                <button
+                  type="button"
+                  onClick={onManualSyncNow}
+                  disabled={
+                    syncingNow ||
+                    previewingSync ||
+                    syncProvider === 'none' ||
+                    (syncProvider === 'local_folder' && !syncFolderPath.trim()) ||
+                    (syncProvider === 'google_drive_appdata' && !googleConnected)
+                  }
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 disabled:opacity-50 text-white text-xs font-semibold transition cursor-pointer"
+                >
+                  <RefreshCw
+                    className={`w-3.5 h-3.5 ${syncingNow ? 'animate-spin' : ''}`}
+                  />
+                  {syncingNow ? 'Đang đồng bộ...' : 'Đồng bộ ngay'}
+                </button>
+              </div>
             </div>
 
             {settings && (

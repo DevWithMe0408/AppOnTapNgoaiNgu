@@ -20,8 +20,14 @@ function main(): void {
     performDailyBackupIfNeeded(db, DEFAULT_DB_PATH, DEFAULT_BACKUP_DIR);
 
     console.log(
-      `[SYNC OK] File: ${path.relative(PROJECT_ROOT, res.filePath)} | Total rows: ${res.totalRows} | +${res.insertedCount} NEW | ~${res.updatedCount} UPDATED (SRS preserved) | =${res.skippedCount} UNCHANGED (skipped) | Vocab upserted: ${res.vocabUpsertedCount}`
+      `[SYNC OK] File: ${path.relative(PROJECT_ROOT, res.filePath)} | Total rows: ${res.totalRows} | +${res.insertedCount} NEW | ~${res.updatedCount} UPDATED (SRS preserved) | =${res.skippedCount} SKIPPED (${res.keptLocalCount ?? 0} kept local) | Vocab upserted: ${res.vocabUpsertedCount}`
     );
+    if (res.warningDetails && res.warningDetails.length > 0) {
+      console.warn(`[SYNC WARNING] ${res.warningDetails.length} dòng xung đột được giữ nguyên bản trên máy:`);
+      for (const w of res.warningDetails) {
+        console.warn(`  - ${w}`);
+      }
+    }
   } finally {
     db.close();
   }

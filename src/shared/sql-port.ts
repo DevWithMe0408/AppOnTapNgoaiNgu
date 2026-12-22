@@ -137,7 +137,7 @@ CREATE INDEX IF NOT EXISTS idx_sentence_phrases_sid
 CREATE INDEX IF NOT EXISTS idx_review_logs_sid
     ON review_logs(sentence_id, reviewed_at);
 
-CREATE UNIQUE INDEX IF NOT EXISTS idx_sentences_lang_extid
+CREATE INDEX IF NOT EXISTS idx_sentences_lang_extid_lookup
     ON sentences(lang, external_id, sentence_role)
     WHERE external_id IS NOT NULL;
 
@@ -204,6 +204,21 @@ export function runMigrations(
   if (!sentenceCols.has('deleted_at')) {
     db.exec('ALTER TABLE sentences ADD COLUMN deleted_at TEXT NULL;');
   }
+  const addedSyncedContentHash = !sentenceCols.has('synced_content_hash');
+  if (addedSyncedContentHash) {
+    db.exec('ALTER TABLE sentences ADD COLUMN synced_content_hash TEXT NULL;');
+  }
+  if (!sentenceCols.has('synced_deleted_at')) {
+    db.exec('ALTER TABLE sentences ADD COLUMN synced_deleted_at TEXT NULL;');
+  }
+
+  // Bỏ UNIQUE INDEX cứng trên external_id (chuyển sang index thường) để hỗ trợ Giữ cả 2 & chia sẻ file
+  db.exec(`
+    DROP INDEX IF EXISTS idx_sentences_lang_extid;
+    CREATE INDEX IF NOT EXISTS idx_sentences_lang_extid_lookup
+        ON sentences(lang, external_id, sentence_role)
+        WHERE external_id IS NOT NULL;
+  `);
 
   const reviewLogCols = getTableColumnNames(db, 'review_logs');
   if (!reviewLogCols.has('log_uid')) {
@@ -287,6 +302,22 @@ export function runMigrations(
   db.prepare(
     'UPDATE review_logs SET device_id = ? WHERE device_id IS NULL'
   ).run(settingsRow.device_id);
+
+  // Backfill một lần duy nhất cho DB cũ đã từng sync để tránh báo xung đột giả ngay lần sync đầu sau nâng cấp
+  if (addedSyncedContentHash) {
+    const syncState = db
+      .prepare('SELECT last_synced_revision, last_synced_at FROM app_settings WHERE id = 1')
+      .get() as { last_synced_revision: number; last_synced_at: string | null } | undefined;
+    if (syncState && Number(syncState.last_synced_revision) > 0 && syncState.last_synced_at) {
+      db.prepare(
+        `UPDATE sentences
+         SET synced_content_hash = content_hash,
+             synced_deleted_at = deleted_at
+         WHERE synced_content_hash IS NULL
+           AND COALESCE(content_updated_at, created_at) <= ?`
+      ).run(syncState.last_synced_at);
+    }
+  }
 }
 
 /**

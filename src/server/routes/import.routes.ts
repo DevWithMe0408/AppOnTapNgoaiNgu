@@ -1,7 +1,11 @@
 import fs from 'node:fs';
 import { Hono } from 'hono';
 import type { DatabaseSync } from 'node:sqlite';
-import type { ImportRowInputDTO, Language } from '../../shared/types';
+import type {
+  ImportResolutionChoice,
+  ImportRowInputDTO,
+  Language,
+} from '../../shared/types';
 import {
   commitImportRows,
   MASTER_CSV_PATH,
@@ -63,6 +67,7 @@ export function createImportRoutes(
         rows?: ImportRowInputDTO[];
         rawContent?: string;
         langDefault?: Language;
+        resolutions?: Record<number, ImportResolutionChoice>;
       }>();
 
       const langDefault: Language = body.langDefault === 'fr' ? 'fr' : 'en';
@@ -82,7 +87,9 @@ export function createImportRoutes(
         );
       }
 
-      const result = commitImportRows(getDb(), rowsToCommit);
+      const result = commitImportRows(getDb(), rowsToCommit, new Date(), {
+        resolutions: body.resolutions,
+      });
       return c.json(result);
     } catch (err) {
       return c.json(

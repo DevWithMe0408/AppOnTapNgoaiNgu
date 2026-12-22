@@ -20,29 +20,27 @@ export interface GzipCodec {
 }
 
 /**
- * Gzip codec mặc định dùng Web Streams API (`CompressionStream` / `DecompressionStream`),
- * hoạt động sẵn trên cả Node.js 22+ và Android WebView (One UI 7 / Chrome).
+ * Gzip codec mặc định dùng Web Streams API (`Blob.stream().pipeThrough(...)`),
+ * hoạt động sẵn trên cả Node.js 22+ và Android WebView (One UI 7 / Chrome),
+ * tự quản lý backpressure an toàn cho payload lớn (hàng trăm KB / MB) không bao giờ bị deadlock.
  */
 export const webGzipCodec: GzipCodec = {
   async compress(text: string): Promise<Uint8Array> {
-    const encoder = new TextEncoder();
-    const input = encoder.encode(text);
-    const cs = new CompressionStream('gzip');
-    const writer = cs.writable.getWriter();
-    await writer.write(input);
-    await writer.close();
-    const buf = await new Response(cs.readable).arrayBuffer();
+    const input = new TextEncoder().encode(text);
+    const stream = new Blob([input])
+      .stream()
+      .pipeThrough(new CompressionStream('gzip'));
+    const buf = await new Response(stream).arrayBuffer();
     return new Uint8Array(buf);
   },
 
   async decompress(bytes: Uint8Array): Promise<string> {
-    const ds = new DecompressionStream('gzip');
-    const writer = ds.writable.getWriter();
     const copy = new Uint8Array(bytes.byteLength);
     copy.set(bytes);
-    await writer.write(copy);
-    await writer.close();
-    const buf = await new Response(ds.readable).arrayBuffer();
+    const stream = new Blob([copy])
+      .stream()
+      .pipeThrough(new DecompressionStream('gzip'));
+    const buf = await new Response(stream).arrayBuffer();
     return new TextDecoder('utf-8').decode(buf);
   },
 };

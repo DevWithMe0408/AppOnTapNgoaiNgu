@@ -4,13 +4,18 @@ import path from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import type {
   ImportCommitResultDTO,
+  ImportExistingCardSummary,
+  ImportMatchType,
   ImportPreviewResponseDTO,
+  ImportResolutionChoice,
   ImportRowInputDTO,
   ImportRowPreviewDTO,
   ImportRowType,
   Language,
   ParsedSentencePayload,
+  PhraseHighlight,
   SentenceRole,
+  StudyStatus,
 } from '../../shared/types';
 import {
   computeContentHash,
@@ -38,12 +43,85 @@ export const MASTER_CSV_PATH = path.join(
 interface ExistingSentenceMeta {
   id: number;
   external_id: string | null;
+  sync_uid: string | null;
   lang: Language;
   sentence_role: SentenceRole;
   has_answer: number;
   pair_group_id: string | null;
   pair_order: number;
+  vi_text: string;
+  target_text: string;
+  target_dedup_key: string;
+  vi_dedup_key: string;
   content_hash: string;
+  note: string | null;
+  status: StudyStatus;
+  memory_level: number;
+  repetition_count: number;
+  content_updated_at: string | null;
+}
+
+const EXISTING_META_SELECT = `
+  SELECT id, external_id, sync_uid, lang, sentence_role, has_answer, pair_group_id, pair_order,
+         vi_text, target_text, target_dedup_key, vi_dedup_key, content_hash, note,
+         status, memory_level, repetition_count, content_updated_at
+  FROM sentences
+`;
+
+function loadExistingCardSummary(
+  db: DatabaseSync,
+  meta: ExistingSentenceMeta
+): ImportExistingCardSummary {
+  const phraseRows = db
+    .prepare(
+      `SELECT sp.id, sp.vocab_id, sp.color_slot, sp.vi_highlight_text, sp.vi_start_idx, sp.vi_end_idx,
+              sp.target_phrase_text, sp.target_word_indices_json, v.base_vi, v.base_target
+       FROM sentence_phrases sp
+       LEFT JOIN vocab_items v ON v.id = sp.vocab_id
+       WHERE sp.sentence_id = ?
+       ORDER BY sp.color_slot ASC, sp.id ASC`
+    )
+    .all(meta.id) as Array<{
+    id: number;
+    vocab_id: number | null;
+    color_slot: number;
+    vi_highlight_text: string;
+    vi_start_idx: number;
+    vi_end_idx: number;
+    target_phrase_text: string;
+    target_word_indices_json: string;
+    base_vi: string | null;
+    base_target: string | null;
+  }>;
+
+  const phrases: PhraseHighlight[] = phraseRows.map((pr) => ({
+    id: Number(pr.id),
+    vocabId: pr.vocab_id !== null ? Number(pr.vocab_id) : null,
+    colorSlot: Number(pr.color_slot),
+    viHighlightText: pr.vi_highlight_text,
+    viStartIdx: Number(pr.vi_start_idx),
+    viEndIdx: Number(pr.vi_end_idx),
+    targetPhraseText: pr.target_phrase_text,
+    targetWordIndices: JSON.parse(pr.target_word_indices_json) as number[],
+    baseVi: pr.base_vi ?? undefined,
+    baseTarget: pr.base_target ?? undefined,
+  }));
+
+  return {
+    id: Number(meta.id),
+    externalId: meta.external_id ?? null,
+    syncUid: meta.sync_uid ?? null,
+    sentenceRole: meta.sentence_role,
+    hasAnswer: Number(meta.has_answer) === 1,
+    viText: meta.vi_text,
+    targetText: meta.target_text,
+    phrases,
+    note: meta.note ?? null,
+    status: meta.status,
+    memoryLevel: Number(meta.memory_level),
+    repetitionCount: Number(meta.repetition_count),
+    contentUpdatedAt: meta.content_updated_at ?? null,
+  };
 }
 
 /**
@@ -212,6 +290,7 @@ export function parseRawImportText(
   const firstHeader = records[0].map(normalizeHeaderName);
   const knownHeaders = new Set([
     'external_id',
+    'sync_uid',
     'id',
     'code',
     'lang',
@@ -259,6 +338,7 @@ export function parseRawImportText(
   };
 
   const idxExtId = colIdx(['external_id', 'id', 'code']);
+  const idxSyncUid = colIdx(['sync_uid']);
   const idxLang = colIdx(['lang', 'language']);
   const idxType = colIdx(['type', 'role']);
   const idxVi = colIdx(['vi_text', 'vi', 'vietnamese']);
@@ -334,6 +414,7 @@ export function parseRawImportText(
     result.push({
       rowNumber: r,
       externalId: getCol(idxExtId) || null,
+      syncUid: getCol(idxSyncUid) || null,
       lang,
       type,
       rawViText: getCol(idxVi),
@@ -350,74 +431,111 @@ export function parseRawImportText(
 }
 
 /**
- * Tìm bản ghi câu đã tồn tại trong SQLite theo cơ chế 2 tầng kiểu Anki:
- * 1. `(lang, external_id, sentence_role)` (hỗ trợ cả trường hợp đổi STANDALONE <-> QUESTION cùng external_id)
- * 2. `target_dedup_key`
- * 3. `vi_dedup_key` (chỉ khớp tự động khi có duy nhất 1 bản ghi trùng `vi_dedup_key`)
+ * Tìm bản ghi câu còn sống (`deleted_at IS NULL`) trong SQLite theo cơ chế **Content-First**:
+ * 1. `sync_uid` (UUID nội bộ nếu file export có kèm)
+ * 2. `target_dedup_key` (câu ngoại ngữ không dấu — ưu tiên nội dung thực)
+ * 3. `external_id` (chỉ là mã tham chiếu phụ, phân biệt trùng nội dung hay ID Collision)
+ * 4. `vi_dedup_key` (trùng nghĩa Việt nhưng khác câu ngoại ngữ -> cảnh báo VI_SIMILAR, mặc định giữ cả 2)
  */
 function findExistingSentence(
   db: DatabaseSync,
   params: {
     lang: Language;
+    syncUid?: string | null;
     externalId: string | null;
     sentenceRole: SentenceRole;
     targetDedupKey: string;
     viDedupKey: string;
   }
-): ExistingSentenceMeta | null {
+): { existing: ExistingSentenceMeta; matchType: ImportMatchType } | null {
+  if (params.syncUid) {
+    const bySyncUid = db
+      .prepare(
+        `${EXISTING_META_SELECT}
+         WHERE sync_uid = ? AND deleted_at IS NULL
+         LIMIT 1`
+      )
+      .get(params.syncUid) as unknown as ExistingSentenceMeta | undefined;
+    if (bySyncUid) {
+      return { existing: bySyncUid, matchType: 'SYNC_UID' };
+    }
+  }
+
+  const byTarget = db
+    .prepare(
+      `${EXISTING_META_SELECT}
+       WHERE target_dedup_key = ? AND deleted_at IS NULL
+       ORDER BY id ASC
+       LIMIT 1`
+    )
+    .get(params.targetDedupKey) as unknown as ExistingSentenceMeta | undefined;
+  if (byTarget) {
+    return { existing: byTarget, matchType: 'TARGET_DEDUP' };
+  }
+
   if (params.externalId) {
     const exactRole = db
       .prepare(
-        `SELECT id, external_id, lang, sentence_role, has_answer, pair_group_id, pair_order, content_hash
-         FROM sentences
-         WHERE lang = ? AND external_id = ? AND sentence_role = ?`
+        `${EXISTING_META_SELECT}
+         WHERE lang = ? AND external_id = ? AND sentence_role = ? AND deleted_at IS NULL
+         ORDER BY id ASC
+         LIMIT 1`
       )
       .get(
         params.lang,
         params.externalId,
         params.sentenceRole
       ) as unknown as ExistingSentenceMeta | undefined;
-    if (exactRole) return exactRole;
+    if (exactRole) {
+      return { existing: exactRole, matchType: 'EXTERNAL_ID' };
+    }
 
     if (params.sentenceRole !== 'ANSWER') {
       const primaryFallback = db
         .prepare(
-          `SELECT id, external_id, lang, sentence_role, has_answer, pair_group_id, pair_order, content_hash
-           FROM sentences
-           WHERE lang = ? AND external_id = ? AND sentence_role IN ('STANDALONE', 'QUESTION')
+          `${EXISTING_META_SELECT}
+           WHERE lang = ? AND external_id = ? AND sentence_role IN ('STANDALONE', 'QUESTION') AND deleted_at IS NULL
+           ORDER BY id ASC
            LIMIT 1`
         )
         .get(params.lang, params.externalId) as unknown as
         | ExistingSentenceMeta
         | undefined;
-      if (primaryFallback) return primaryFallback;
+      if (primaryFallback) {
+        return { existing: primaryFallback, matchType: 'EXTERNAL_ID' };
+      }
     }
   }
 
-  const byTarget = db
+  const byVi = db
     .prepare(
-      `SELECT id, external_id, lang, sentence_role, has_answer, pair_group_id, pair_order, content_hash
-       FROM sentences
-       WHERE target_dedup_key = ?
+      `${EXISTING_META_SELECT}
+       WHERE vi_dedup_key = ? AND deleted_at IS NULL
        ORDER BY id ASC
        LIMIT 1`
     )
-    .get(params.targetDedupKey) as unknown as ExistingSentenceMeta | undefined;
-  if (byTarget) return byTarget;
-
-  const byViRows = db
-    .prepare(
-      `SELECT id, external_id, lang, sentence_role, has_answer, pair_group_id, pair_order, content_hash
-       FROM sentences
-       WHERE vi_dedup_key = ?
-       LIMIT 2`
-    )
-    .all(params.viDedupKey) as unknown as ExistingSentenceMeta[];
-  if (byViRows.length === 1) {
-    return byViRows[0];
+    .get(params.viDedupKey) as unknown as ExistingSentenceMeta | undefined;
+  if (byVi) {
+    return { existing: byVi, matchType: 'VI_DEDUP' };
   }
 
   return null;
+}
+
+function isExternalIdInUse(
+  db: DatabaseSync,
+  lang: Language,
+  externalId: string | null
+): boolean {
+  if (!externalId) return false;
+  const row = db
+    .prepare(
+      `SELECT 1 AS hit FROM sentences
+       WHERE lang = ? AND external_id = ? AND deleted_at IS NULL
+       LIMIT 1`
+    )
+    .get(lang, externalId) as { hit: number } | undefined;
+  return Boolean(row?.hit);
 }
 
 function evaluateSingleImportRow(
@@ -546,45 +664,105 @@ function evaluateSingleImportRow(
       hasAnswer: false,
     });
 
-    const existingQ = findExistingSentence(db, {
+    const matchQ = findExistingSentence(db, {
       lang: row.lang,
+      syncUid: row.syncUid ?? null,
       externalId: row.externalId,
       sentenceRole: 'QUESTION',
       targetDedupKey: qTargetDedup,
       viDedupKey: qViDedup,
     });
+    const existingQ = matchQ?.existing ?? null;
+    const matchTypeQ: ImportMatchType = matchQ?.matchType ?? 'NONE';
 
     let existingA: ExistingSentenceMeta | null = null;
+    let matchTypeA: ImportMatchType = 'NONE';
     if (existingQ?.pair_group_id) {
       const partnerA = db
         .prepare(
-          `SELECT id, external_id, lang, sentence_role, has_answer, pair_group_id, pair_order, content_hash
-           FROM sentences
-           WHERE pair_group_id = ? AND sentence_role = 'ANSWER'
+          `${EXISTING_META_SELECT}
+           WHERE pair_group_id = ? AND sentence_role = 'ANSWER' AND deleted_at IS NULL
            LIMIT 1`
         )
         .get(existingQ.pair_group_id) as unknown as
         | ExistingSentenceMeta
         | undefined;
-      existingA = partnerA ?? null;
+      if (partnerA) {
+        existingA = partnerA;
+        matchTypeA = matchTypeQ;
+      }
     }
     if (!existingA) {
-      existingA = findExistingSentence(db, {
+      const matchA = findExistingSentence(db, {
         lang: row.lang,
         externalId: row.externalId,
         sentenceRole: 'ANSWER',
         targetDedupKey: aTargetDedup,
         viDedupKey: aViDedup,
       });
+      if (matchA) {
+        existingA = matchA.existing;
+        matchTypeA = matchA.matchType;
+      }
     }
+
+    const existingQSummary = existingQ ? loadExistingCardSummary(db, existingQ) : null;
+    const existingASummary = existingA ? loadExistingCardSummary(db, existingA) : null;
 
     if (!existingQ && !existingA) {
       return {
         ...row,
         action: 'NEW',
+        matchType: 'NONE',
         actionReason: 'Thêm mới cặp Câu hỏi & Câu trả lời',
         existingSentenceId: null,
         existingAnswerSentenceId: null,
+        existingCard: null,
+        existingAnswerCard: null,
+        primaryParsed,
+        answerParsed,
+      };
+    }
+
+    // Kiểm tra đụng độ external_id nhưng cả câu Việt lẫn câu Ngoại ngữ đều khác hoàn toàn
+    if (
+      matchTypeQ === 'EXTERNAL_ID' &&
+      existingQ &&
+      existingQ.target_dedup_key !== qTargetDedup &&
+      existingQ.vi_dedup_key !== qViDedup
+    ) {
+      return {
+        ...row,
+        action: 'ID_COLLISION',
+        matchType: 'EXTERNAL_ID',
+        defaultResolution: 'keep_both',
+        actionReason:
+          'Trùng mã external_id nhưng khác hoàn toàn nội dung câu hỏi! Mặc định thêm cặp mới bằng ID nội bộ riêng (không ghi đè câu cũ).',
+        existingSentenceId: Number(existingQ.id),
+        existingAnswerSentenceId: existingA ? Number(existingA.id) : null,
+        existingCard: existingQSummary,
+        existingAnswerCard: existingASummary,
+        primaryParsed,
+        answerParsed,
+      };
+    }
+
+    if (
+      matchTypeQ === 'VI_DEDUP' &&
+      existingQ &&
+      existingQ.target_dedup_key !== qTargetDedup
+    ) {
+      return {
+        ...row,
+        action: 'VI_SIMILAR',
+        matchType: 'VI_DEDUP',
+        defaultResolution: 'keep_both',
+        actionReason:
+          'Trùng nghĩa Tiếng Việt ở câu hỏi nhưng khác câu Ngoại ngữ (có thể là cách diễn đạt khác — mặc định giữ cả 2).',
+        existingSentenceId: Number(existingQ.id),
+        existingAnswerSentenceId: existingA ? Number(existingA.id) : null,
+        existingCard: existingQSummary,
+        existingAnswerCard: existingASummary,
         primaryParsed,
         answerParsed,
       };
@@ -593,11 +771,15 @@ function evaluateSingleImportRow(
     if (existingQ && !existingA) {
       return {
         ...row,
-        action: 'UPDATED',
+        action: 'CONTENT_CONFLICT',
+        matchType: matchTypeQ,
+        defaultResolution: 'use_incoming',
         actionReason:
-          'Nâng cấp Câu hỏi chưa có trả lời thành Cặp Hỏi–Đáp (giữ nguyên 100% SRS câu hỏi)',
+          'Nâng cấp Câu hỏi chưa có trả lời thành Cặp Hỏi–Đáp (mặc định cập nhật & giữ nguyên 100% SRS câu hỏi)',
         existingSentenceId: Number(existingQ.id),
         existingAnswerSentenceId: null,
+        existingCard: existingQSummary,
+        existingAnswerCard: null,
         primaryParsed,
         answerParsed,
       };
@@ -615,9 +797,60 @@ function evaluateSingleImportRow(
       return {
         ...row,
         action: 'UNCHANGED',
+        matchType: matchTypeQ,
         actionReason: 'Đã tồn tại & không thay đổi nội dung (Bỏ qua)',
         existingSentenceId: Number(existingQ.id),
         existingAnswerSentenceId: Number(existingA.id),
+        existingCard: existingQSummary,
+        existingAnswerCard: existingASummary,
+        primaryParsed,
+        answerParsed,
+      };
+    }
+
+    const effectiveMatchType: ImportMatchType =
+      matchTypeQ !== 'NONE' ? matchTypeQ : matchTypeA;
+
+    if (
+      effectiveMatchType === 'EXTERNAL_ID' &&
+      !existingQ &&
+      existingA &&
+      existingA.target_dedup_key !== aTargetDedup &&
+      existingA.vi_dedup_key !== aViDedup
+    ) {
+      return {
+        ...row,
+        action: 'ID_COLLISION',
+        matchType: 'EXTERNAL_ID',
+        defaultResolution: 'keep_both',
+        actionReason:
+          'Trùng mã external_id với câu trả lời khác nội dung! Mặc định thêm cặp mới bằng ID nội bộ riêng.',
+        existingSentenceId: null,
+        existingAnswerSentenceId: Number(existingA.id),
+        existingCard: null,
+        existingAnswerCard: existingASummary,
+        primaryParsed,
+        answerParsed,
+      };
+    }
+
+    if (
+      effectiveMatchType === 'VI_DEDUP' &&
+      !existingQ &&
+      existingA &&
+      existingA.target_dedup_key !== aTargetDedup
+    ) {
+      return {
+        ...row,
+        action: 'VI_SIMILAR',
+        matchType: 'VI_DEDUP',
+        defaultResolution: 'keep_both',
+        actionReason:
+          'Trùng nghĩa Tiếng Việt ở câu trả lời nhưng khác câu Ngoại ngữ (mặc định giữ cả 2).',
+        existingSentenceId: null,
+        existingAnswerSentenceId: Number(existingA.id),
+        existingCard: null,
+        existingAnswerCard: existingASummary,
         primaryParsed,
         answerParsed,
       };
@@ -625,10 +858,15 @@ function evaluateSingleImportRow(
 
     return {
       ...row,
-      action: 'UPDATED',
-      actionReason: 'Cập nhật nội dung cặp Hỏi–Đáp (Giữ nguyên 100% SRS)',
+      action: 'CONTENT_CONFLICT',
+      matchType: effectiveMatchType,
+      defaultResolution: 'keep_local',
+      actionReason:
+        'Cặp Hỏi–Đáp đã tồn tại nhưng khác nội dung (mặc định giữ bản trên máy; chọn "Lấy từ file" để cập nhật và giữ 100% SRS)',
       existingSentenceId: existingQ ? Number(existingQ.id) : null,
       existingAnswerSentenceId: existingA ? Number(existingA.id) : null,
+      existingCard: existingQSummary,
+      existingAnswerCard: existingASummary,
       primaryParsed,
       answerParsed,
     };
@@ -655,28 +893,35 @@ function evaluateSingleImportRow(
     hasAnswer: false,
   });
 
-  const existing = findExistingSentence(db, {
+  const match = findExistingSentence(db, {
     lang: row.lang,
+    syncUid: row.syncUid ?? null,
     externalId: row.externalId,
     sentenceRole: role,
     targetDedupKey: targetDedup,
     viDedupKey: viDedup,
   });
 
-  if (!existing) {
+  if (!match) {
     return {
       ...row,
       action: 'NEW',
+      matchType: 'NONE',
       actionReason:
         role === 'QUESTION'
           ? 'Thêm mới Câu hỏi (Chưa có trả lời)'
           : 'Thêm mới Câu đơn',
       existingSentenceId: null,
       existingAnswerSentenceId: null,
+      existingCard: null,
+      existingAnswerCard: null,
       primaryParsed,
       answerParsed: null,
     };
   }
+
+  const { existing, matchType } = match;
+  const existingSummary = loadExistingCardSummary(db, existing);
 
   if (
     existing.content_hash === incomingHash &&
@@ -686,9 +931,50 @@ function evaluateSingleImportRow(
     return {
       ...row,
       action: 'UNCHANGED',
+      matchType,
       actionReason: 'Đã tồn tại & không thay đổi nội dung (Bỏ qua)',
       existingSentenceId: Number(existing.id),
       existingAnswerSentenceId: null,
+      existingCard: existingSummary,
+      existingAnswerCard: null,
+      primaryParsed,
+      answerParsed: null,
+    };
+  }
+
+  if (
+    matchType === 'EXTERNAL_ID' &&
+    existing.target_dedup_key !== targetDedup &&
+    existing.vi_dedup_key !== viDedup
+  ) {
+    return {
+      ...row,
+      action: 'ID_COLLISION',
+      matchType: 'EXTERNAL_ID',
+      defaultResolution: 'keep_both',
+      actionReason:
+        'Trùng mã external_id nhưng khác hoàn toàn nội dung! Mặc định thêm mới bằng ID nội bộ riêng (không ghi đè câu cũ).',
+      existingSentenceId: Number(existing.id),
+      existingAnswerSentenceId: null,
+      existingCard: existingSummary,
+      existingAnswerCard: null,
+      primaryParsed,
+      answerParsed: null,
+    };
+  }
+
+  if (matchType === 'VI_DEDUP' && existing.target_dedup_key !== targetDedup) {
+    return {
+      ...row,
+      action: 'VI_SIMILAR',
+      matchType: 'VI_DEDUP',
+      defaultResolution: 'keep_both',
+      actionReason:
+        'Trùng nghĩa Tiếng Việt nhưng khác câu Ngoại ngữ (có thể là cách diễn đạt khác — mặc định giữ cả 2).',
+      existingSentenceId: Number(existing.id),
+      existingAnswerSentenceId: null,
+      existingCard: existingSummary,
+      existingAnswerCard: null,
       primaryParsed,
       answerParsed: null,
     };
@@ -696,17 +982,33 @@ function evaluateSingleImportRow(
 
   return {
     ...row,
-    action: 'UPDATED',
-    actionReason: 'Cập nhật nội dung / cụm highlight (Giữ nguyên 100% SRS)',
+    action: 'CONTENT_CONFLICT',
+    matchType,
+    defaultResolution: 'keep_local',
+    actionReason:
+      matchType === 'EXTERNAL_ID'
+        ? 'Trùng mã external_id & nghĩa Việt nhưng khác câu Ngoại ngữ (mặc định giữ bản trên máy; chọn "Lấy từ file" để cập nhật và giữ 100% SRS)'
+        : 'Trùng câu ngoại ngữ nhưng khác nghĩa Việt / cụm highlight / ghi chú (mặc định giữ bản trên máy; chọn "Lấy từ file" để cập nhật và giữ 100% SRS)',
     existingSentenceId: Number(existing.id),
     existingAnswerSentenceId: null,
+    existingCard: existingSummary,
+    existingAnswerCard: null,
     primaryParsed,
     answerParsed: null,
   };
 }
 
+export function isConflictAction(action: ImportRowPreviewDTO['action']): boolean {
+  return (
+    action === 'CONTENT_CONFLICT' ||
+    action === 'ID_COLLISION' ||
+    action === 'VI_SIMILAR' ||
+    action === 'UPDATED'
+  );
+}
+
 /**
- * Xem trước kết quả phân tích & kiểm tra trùng kiểu Anki trước khi ghi vào DB.
+ * Xem trước kết quả phân tích & kiểm tra trùng Content-First trước khi ghi vào DB.
  */
 export function previewImportRows(
   db: DatabaseSync,
@@ -715,13 +1017,18 @@ export function previewImportRows(
   const rows = rawRows.map((r) => evaluateSingleImportRow(db, r));
   let newCount = 0;
   let updatedCount = 0;
+  let conflictCount = 0;
   let unchangedCount = 0;
   let errorCount = 0;
 
   for (const r of rows) {
     if (r.action === 'NEW') newCount++;
-    else if (r.action === 'UPDATED') updatedCount++;
-    else if (r.action === 'UNCHANGED') unchangedCount++;
+    else if (isConflictAction(r.action)) {
+      conflictCount++;
+      if (r.defaultResolution === 'use_incoming' || r.action === 'UPDATED') {
+        updatedCount++;
+      }
+    } else if (r.action === 'UNCHANGED') unchangedCount++;
     else errorCount++;
   }
 
@@ -729,6 +1036,7 @@ export function previewImportRows(
     rows,
     newCount,
     updatedCount,
+    conflictCount,
     unchangedCount,
     errorCount,
   };
@@ -911,13 +1219,25 @@ function updateExistingSentencePreservingSrs(
   return { vocabCount };
 }
 
+export interface CommitImportOptions {
+  resolutions?: Record<number, ImportResolutionChoice>;
+  /**
+   * Chế độ an toàn không tương tác (CLI `npm run import:sync`):
+   * không tự ý ghi đè xung đột nội dung hay ID Collision — chỉ thêm mới,
+   * nâng cấp Câu hỏi lẻ -> Cặp Hỏi-Đáp, và ghi cảnh báo cho các dòng xung đột.
+   */
+  safeNonInteractive?: boolean;
+}
+
 /**
- * Thực thi Upsert hàng loạt kiểu Anki trong **1 SQLite Transaction duy nhất**.
+ * Thực thi Upsert hàng loạt trong **1 SQLite Transaction duy nhất**,
+ * hỗ trợ chọn từng dòng: Giữ trên máy (`keep_local`) / Lấy từ file giữ SRS (`use_incoming`) / Giữ cả 2 (`keep_both`).
  */
 export function commitImportRows(
   db: DatabaseSync,
   rawRows: ImportRowInputDTO[],
-  now: Date = new Date()
+  now: Date = new Date(),
+  options?: CommitImportOptions
 ): ImportCommitResultDTO {
   const nowIso = now.toISOString();
 
@@ -925,9 +1245,13 @@ export function commitImportRows(
     let insertedCount = 0;
     let updatedCount = 0;
     let skippedCount = 0;
+    let keptLocalCount = 0;
+    let duplicatedCount = 0;
+    let conflictCount = 0;
     let vocabUpsertedCount = 0;
     let errorCount = 0;
     const errorDetails: string[] = [];
+    const warningDetails: string[] = [];
 
     for (const rawRow of rawRows) {
       const evaluated = evaluateSingleImportRow(db, rawRow);
@@ -946,12 +1270,12 @@ export function commitImportRows(
       const note = evaluated.note?.trim() || null;
 
       if (evaluated.action === 'UNCHANGED') {
-        if (extId && evaluated.existingSentenceId) {
+        if (extId && evaluated.existingSentenceId && !isExternalIdInUse(db, evaluated.lang, extId)) {
           db.prepare(
             'UPDATE sentences SET external_id = COALESCE(external_id, ?) WHERE id = ?'
           ).run(extId, evaluated.existingSentenceId);
         }
-        if (extId && evaluated.existingAnswerSentenceId) {
+        if (extId && evaluated.existingAnswerSentenceId && !isExternalIdInUse(db, evaluated.lang, extId)) {
           db.prepare(
             'UPDATE sentences SET external_id = COALESCE(external_id, ?) WHERE id = ?'
           ).run(extId, evaluated.existingAnswerSentenceId);
@@ -960,15 +1284,100 @@ export function commitImportRows(
         continue;
       }
 
+      // Xác định cách giải quyết khi dòng bị trùng / xung đột
+      let resolution: ImportResolutionChoice | null = null;
+      if (isConflictAction(evaluated.action)) {
+        conflictCount++;
+        const explicitChoice = options?.resolutions?.[evaluated.rowNumber];
+        if (explicitChoice) {
+          resolution = explicitChoice;
+        } else if (options?.safeNonInteractive) {
+          // CLI an toàn: chỉ tự động nâng cấp QUESTION_ONLY -> QA_PAIR; còn lại giữ nguyên trên máy và cảnh báo
+          if (evaluated.defaultResolution === 'use_incoming') {
+            resolution = 'use_incoming';
+          } else {
+            resolution = 'keep_local';
+            const label = evaluated.externalId
+              ? `Dòng ${evaluated.rowNumber} (${evaluated.externalId})`
+              : `Dòng ${evaluated.rowNumber}`;
+            warningDetails.push(
+              `${label} [${evaluated.action}]: Giữ nguyên bản trên máy (${evaluated.actionReason ?? 'phát hiện xung đột'}). Hãy import qua giao diện App để chọn giữ bản phù hợp.`
+            );
+          }
+        } else {
+          resolution = evaluated.defaultResolution ?? 'keep_local';
+        }
+
+        if (resolution === 'keep_local') {
+          const cardsCount = evaluated.type === 'QA_PAIR' ? 2 : 1;
+          keptLocalCount += cardsCount;
+          skippedCount += cardsCount;
+          continue;
+        }
+
+        if (resolution === 'keep_both') {
+          const safeExtId =
+            extId && isExternalIdInUse(db, evaluated.lang, extId) ? null : extId;
+
+          if (evaluated.type === 'QA_PAIR' && evaluated.answerParsed) {
+            const freshPairGroupId = generatePairGroupId();
+            const rQ = insertNewSentenceInImport(db, {
+              externalId: safeExtId,
+              lang: evaluated.lang,
+              sentenceRole: 'QUESTION',
+              hasAnswer: true,
+              pairGroupId: freshPairGroupId,
+              pairOrder: 1,
+              parsed: evaluated.primaryParsed,
+              note,
+              now,
+            });
+            const rA = insertNewSentenceInImport(db, {
+              externalId: safeExtId,
+              lang: evaluated.lang,
+              sentenceRole: 'ANSWER',
+              hasAnswer: false,
+              pairGroupId: freshPairGroupId,
+              pairOrder: 2,
+              parsed: evaluated.answerParsed,
+              note,
+              now,
+            });
+            insertedCount += 2;
+            duplicatedCount += 2;
+            vocabUpsertedCount += rQ.vocabCount + rA.vocabCount;
+            continue;
+          }
+
+          const role: SentenceRole =
+            evaluated.type === 'QUESTION_ONLY' ? 'QUESTION' : 'STANDALONE';
+          const r = insertNewSentenceInImport(db, {
+            externalId: safeExtId,
+            lang: evaluated.lang,
+            sentenceRole: role,
+            hasAnswer: false,
+            pairGroupId: null,
+            pairOrder: 1,
+            parsed: evaluated.primaryParsed,
+            note,
+            now,
+          });
+          insertedCount += 1;
+          duplicatedCount += 1;
+          vocabUpsertedCount += r.vocabCount;
+          continue;
+        }
+      }
+
       if (evaluated.type === 'QA_PAIR' && evaluated.answerParsed) {
-        const pairGroupId = extId
-          ? `QA_${evaluated.lang}_${extId}`
-          : generatePairGroupId();
+        const pairGroupId = generatePairGroupId();
 
         if (!evaluated.existingSentenceId && !evaluated.existingAnswerSentenceId) {
           // Cả cặp hoàn toàn mới
+          const safeExtId =
+            extId && isExternalIdInUse(db, evaluated.lang, extId) ? null : extId;
           const rQ = insertNewSentenceInImport(db, {
-            externalId: extId,
+            externalId: safeExtId,
             lang: evaluated.lang,
             sentenceRole: 'QUESTION',
             hasAnswer: true,
@@ -979,7 +1388,7 @@ export function commitImportRows(
             now,
           });
           const rA = insertNewSentenceInImport(db, {
-            externalId: extId,
+            externalId: safeExtId,
             lang: evaluated.lang,
             sentenceRole: 'ANSWER',
             hasAnswer: false,
@@ -1037,12 +1446,19 @@ export function commitImportRows(
           continue;
         }
 
-        // Cả Question & Answer đã tồn tại (hoặc chỉ Answer tồn tại)
+        // Cả Question & Answer đã tồn tại (hoặc chỉ Answer tồn tại) và resolution === 'use_incoming'
         let effectivePairId = pairGroupId;
         if (evaluated.existingSentenceId) {
           const r = db
             .prepare('SELECT pair_group_id FROM sentences WHERE id = ?')
             .get(evaluated.existingSentenceId) as
+            | { pair_group_id: string | null }
+            | undefined;
+          if (r?.pair_group_id) effectivePairId = r.pair_group_id;
+        } else if (evaluated.existingAnswerSentenceId) {
+          const r = db
+            .prepare('SELECT pair_group_id FROM sentences WHERE id = ?')
+            .get(evaluated.existingAnswerSentenceId) as
             | { pair_group_id: string | null }
             | undefined;
           if (r?.pair_group_id) effectivePairId = r.pair_group_id;
@@ -1125,8 +1541,10 @@ export function commitImportRows(
         evaluated.type === 'QUESTION_ONLY' ? 'QUESTION' : 'STANDALONE';
 
       if (evaluated.action === 'NEW' || !evaluated.existingSentenceId) {
+        const safeExtId =
+          extId && isExternalIdInUse(db, evaluated.lang, extId) ? null : extId;
         const res = insertNewSentenceInImport(db, {
-          externalId: extId,
+          externalId: safeExtId,
           lang: evaluated.lang,
           sentenceRole: role,
           hasAnswer: false,
@@ -1138,7 +1556,7 @@ export function commitImportRows(
         });
         insertedCount += 1;
         vocabUpsertedCount += res.vocabCount;
-      } else if (evaluated.action === 'UPDATED') {
+      } else if (resolution === 'use_incoming') {
         const res = updateExistingSentencePreservingSrs(
           db,
           evaluated.existingSentenceId,
@@ -1167,15 +1585,20 @@ export function commitImportRows(
       insertedCount,
       updatedCount,
       skippedCount,
+      keptLocalCount,
+      duplicatedCount,
+      conflictCount,
       vocabUpsertedCount,
       errorCount,
       errorDetails,
+      warningDetails,
     };
   });
 }
 
 /**
- * Đọc trực tiếp một file CSV/TSV (mặc định `imports/master-data.csv`) và đồng bộ Upsert vào SQLite.
+ * Đọc trực tiếp một file CSV/TSV (mặc định `imports/master-data.csv`) và đồng bộ an toàn vào SQLite.
+ * Mặc định không tự ghi đè các câu xung đột nội dung hay đụng độ mã external_id.
  */
 export function syncImportFile(
   db: DatabaseSync,
@@ -1187,7 +1610,9 @@ export function syncImportFile(
   }
   const rawContent = fs.readFileSync(filePath, 'utf8');
   const parsedRows = parseRawImportText(rawContent, 'en');
-  const commitRes = commitImportRows(db, parsedRows, now);
+  const commitRes = commitImportRows(db, parsedRows, now, {
+    safeNonInteractive: true,
+  });
   return {
     ...commitRes,
     totalRows: parsedRows.length,
