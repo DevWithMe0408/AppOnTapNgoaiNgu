@@ -4,9 +4,7 @@ on:
   workflow_dispatch:
   push:
     branches:
-      - main
-      - feature-UiCardBadge-Android-v1
-      - Upgrade-NangCapTinhNangImport
+      - '**'
     tags:
       - 'v*'
 

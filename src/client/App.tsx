@@ -24,6 +24,7 @@ import { api, startDesktopHeartbeat } from './lib/api';
 import { isNativeAndroid } from './lib/platform';
 import { toast } from './lib/toast';
 import { setTtsRate } from './lib/tts';
+import { useIsMobile } from './lib/use-is-mobile';
 import { ImportView } from './components/ImportView';
 import { LanguageSelector } from './components/LanguageSelector';
 import { SentenceManagerView } from './components/SentenceManagerView';
@@ -65,6 +66,8 @@ export const App: React.FC = () => {
   const [pullDistance, setPullDistance] = useState(0);
   const [isPullRefreshing, setIsPullRefreshing] = useState(false);
   const touchStartYRef = useRef<number | null>(null);
+  const isMobile = useIsMobile();
+  const [mobileHeaderHidden, setMobileHeaderHidden] = useState(false);
 
   const appliedInitialLangRef = useRef(false);
   const settingsRef = useRef<AppSettingsDTO | null>(null);
@@ -424,7 +427,55 @@ export const App: React.FC = () => {
     }
   }, [isPullRefreshing, refreshStats, refreshSettings]);
 
+  // Reset thanh header về trạng thái hiện mỗi khi chuyển tab hoặc chuyển sang Desktop
+  useEffect(() => {
+    setMobileHeaderHidden(false);
+  }, [activeTab, isMobile]);
+
+  // Ẩn/hiện header khi cuộn trên Mobile (Kiểu 1 chuẩn Android) cho các màn hình cuộn theo window
+  useEffect(() => {
+    if (!isMobile || activeTab === 'study') return;
+
+    let lastY = Math.max(0, window.scrollY);
+    let accum = 0;
+    const THRESHOLD = 16;
+
+    const handleWindowScroll = () => {
+      const y = Math.max(0, window.scrollY);
+      if (y <= 12) {
+        accum = 0;
+        lastY = y;
+        setMobileHeaderHidden(false);
+        return;
+      }
+
+      const delta = y - lastY;
+      lastY = y;
+      if (delta === 0) return;
+
+      if ((delta > 0 && accum < 0) || (delta < 0 && accum > 0)) {
+        accum = 0;
+      }
+      accum += delta;
+
+      if (accum > THRESHOLD) {
+        setMobileHeaderHidden(true);
+        accum = 0;
+      } else if (accum < -THRESHOLD) {
+        setMobileHeaderHidden(false);
+        accum = 0;
+      }
+    };
+
+    window.addEventListener('scroll', handleWindowScroll, { passive: true });
+    return () => window.removeEventListener('scroll', handleWindowScroll);
+  }, [isMobile, activeTab]);
+
   const handleTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (activeTab === 'study') {
+      touchStartYRef.current = null;
+      return;
+    }
     if (window.scrollY <= 0 && !isPullRefreshing && e.touches.length === 1) {
       touchStartYRef.current = e.touches[0].clientY;
     } else {
@@ -433,7 +484,7 @@ export const App: React.FC = () => {
   };
 
   const handleTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (touchStartYRef.current === null || isPullRefreshing) return;
+    if (activeTab === 'study' || touchStartYRef.current === null || isPullRefreshing) return;
     const dy = e.touches[0].clientY - touchStartYRef.current;
     if (dy > 0 && window.scrollY <= 0) {
       setPullDistance(Math.min(90, dy * 0.55));
@@ -445,22 +496,38 @@ export const App: React.FC = () => {
   const handleTouchEnd = () => {
     if (touchStartYRef.current === null) return;
     touchStartYRef.current = null;
-    if (pullDistance >= 58) {
+    if (activeTab !== 'study' && pullDistance >= 58) {
       handlePullRefresh();
     } else {
       setPullDistance(0);
     }
   };
 
+  const isMobileStudy = isMobile && activeTab === 'study';
+
   return (
     <div
-      className="min-h-screen flex flex-col bg-slate-50"
+      className={
+        isMobileStudy
+          ? 'h-[100dvh] flex flex-col overflow-hidden bg-slate-50'
+          : isMobile
+            ? 'min-h-screen flex flex-col bg-slate-50 pt-14'
+            : 'min-h-screen flex flex-col bg-slate-50'
+      }
       onTouchStart={handleTouchStart}
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
     >
-      {/* Thanh điều hướng cố định trên cùng */}
-      <header className="bg-white border-b border-slate-200 sticky top-0 z-30">
+      {/* Thanh điều hướng: Desktop giữ cố định sticky top-0; Mobile tự ẩn khi cuộn xuống & hiện khi cuộn lên */}
+      <header
+        className={
+          isMobile
+            ? `bg-white border-b border-slate-200 fixed top-0 inset-x-0 z-30 transition-transform duration-200 ease-out will-change-transform ${
+                mobileHeaderHidden ? '-translate-y-full' : 'translate-y-0'
+              }`
+            : 'bg-white border-b border-slate-200 sticky top-0 z-30'
+        }
+      >
         <div className="max-w-5xl mx-auto px-2.5 sm:px-4 h-14 flex items-center justify-between gap-1.5 sm:gap-3">
           <div className="flex items-center gap-1.5 sm:gap-2 shrink-0">
             <button
@@ -636,7 +703,11 @@ export const App: React.FC = () => {
       </header>
 
       {cloudUpdateBanner && (
-        <div className="bg-emerald-50 border-b border-emerald-200 px-4 py-2">
+        <div
+          className={`bg-emerald-50 border-b border-emerald-200 px-4 py-2 shrink-0 ${
+            isMobileStudy ? 'mt-14' : ''
+          }`}
+        >
           <div className="max-w-5xl mx-auto flex flex-wrap items-center justify-between gap-2 text-xs text-emerald-900">
             <span className="font-medium">
               Đã đồng bộ cập nhật mới từ Cloud. Thẻ đang học sẽ không bị ghi đè.
@@ -680,7 +751,13 @@ export const App: React.FC = () => {
         </div>
       )}
 
-      <main className="flex-1">
+      <main
+        className={
+          isMobileStudy
+            ? 'flex-1 min-h-0 flex flex-col overflow-hidden'
+            : 'flex-1'
+        }
+      >
         {activeTab === 'home' && (
           <LanguageSelector
             stats={stats}
@@ -713,6 +790,9 @@ export const App: React.FC = () => {
             lang={activeLang}
             requeueMode={settings?.requeueMode ?? 'end_of_session'}
             refreshQueueSignal={refreshQueueSignal}
+            isMobile={isMobile}
+            mobileHeaderHidden={mobileHeaderHidden}
+            onMobileHeaderHiddenChange={setMobileHeaderHidden}
             onExitToHome={() => {
               refreshStats();
               setActiveTab('home');
