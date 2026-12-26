@@ -77,7 +77,8 @@ public class MainActivity extends BridgeActivity {
             .setAppearanceLightNavigationBars(true);
 
         // Căn lề an toàn để WebView KHÔNG bao giờ đè lên đồng hồ/pin (Android 15/16/17 One UI 7+)
-        // Đồng thời co WebView theo chiều cao bàn phím ảo (IME) để thanh nhập ghim đáy luôn nằm khít ngay trên bàn phím
+        // Không cộng thêm WindowInsetsCompat.Type.ime() vì plugin SystemBars của Capacitor 9
+        // đã tự động set paddingBottom = imeInsets.bottom trên DecorView (cộng thêm sẽ bị trừ bàn phím 2 lần)
         View rootView = findViewById(android.R.id.content);
         if (rootView != null) {
             rootView.setBackgroundColor(Color.WHITE);
@@ -85,9 +86,7 @@ public class MainActivity extends BridgeActivity {
                 Insets bars = insets.getInsets(
                     WindowInsetsCompat.Type.systemBars() | WindowInsetsCompat.Type.displayCutout()
                 );
-                Insets ime = insets.getInsets(WindowInsetsCompat.Type.ime());
-                int bottomInset = Math.max(bars.bottom, ime.bottom);
-                v.setPadding(bars.left, bars.top, bars.right, bottomInset);
+                v.setPadding(bars.left, bars.top, bars.right, bars.bottom);
                 return WindowInsetsCompat.CONSUMED;
             });
         }

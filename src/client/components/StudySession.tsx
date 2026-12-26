@@ -784,7 +784,6 @@ export const StudySession: React.FC<StudySessionProps> = ({
                 evaluation={evaluation}
                 highlightedColorSlot={highlightedColorSlot}
                 hideInputArea
-                onFocusInput={focusMobileInput}
                 onChangeTypedText={setTypedText}
                 onRevealWord={handleRevealWord}
                 onHoverPhraseSlot={setHoveredPhraseSlot}
@@ -891,7 +890,6 @@ export const StudySession: React.FC<StudySessionProps> = ({
                 onMouseDown={(e) => e.preventDefault()}
                 onClick={() => {
                   handleRevealWord(evaluation.activeWordIndex);
-                  focusMobileInput();
                 }}
                 className="shrink-0 h-10 px-2.5 rounded-xl bg-amber-100 active:bg-amber-200 border border-amber-300 text-amber-950 text-xs font-bold inline-flex items-center gap-1 touch-manipulation"
                 title="Gợi ý từ đang gõ"

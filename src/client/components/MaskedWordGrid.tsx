@@ -20,7 +20,6 @@ interface MaskedWordGridProps {
   evaluation: TypingEvaluationResult;
   highlightedColorSlot: number | null;
   hideInputArea?: boolean;
-  onFocusInput?: () => void;
   onChangeTypedText: (nextText: string) => void;
   onRevealWord: (tokenIndex: number) => void;
   onHoverPhraseSlot?: (slot: number | null) => void;
@@ -36,7 +35,6 @@ export const MaskedWordGrid: React.FC<MaskedWordGridProps> = ({
   evaluation,
   highlightedColorSlot,
   hideInputArea = false,
-  onFocusInput,
   onChangeTypedText,
   onRevealWord,
   onHoverPhraseSlot,
@@ -74,9 +72,8 @@ export const MaskedWordGrid: React.FC<MaskedWordGridProps> = ({
 
   const handleEyeClick = (tokenIndex: number) => {
     onRevealWord(tokenIndex);
-    if (hideInputArea) {
-      onFocusInput?.();
-    } else {
+    // Trên Desktop tự focus lại ô gõ cho tiện; trên Mobile giữ nguyên trạng thái bàn phím (không ép bật bàn phím)
+    if (!hideInputArea) {
       textareaRef.current?.focus();
     }
   };
